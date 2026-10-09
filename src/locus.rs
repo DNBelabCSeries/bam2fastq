@@ -1,9 +1,6 @@
-
-use anyhow::{Error, anyhow};
-use regex::Regex;
+use anyhow::{anyhow, Context, Error};
 use serde::Deserialize;
-use std::str::FromStr;
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Locus {
@@ -11,40 +8,62 @@ pub struct Locus {
     pub start: u32,
     pub end: u32,
 }
-
 impl fmt::Display for Locus {
-    fn fmt(
-        &self,
-        f: &mut fmt::Formatter,
-    ) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}:{}-{}", self.chrom, self.start, self.end)
     }
 }
-
-fn remove_commas(s: &str) -> String {
-    let ss = s.to_string();
-    ss.replace(",", "")
-}
-
 impl FromStr for Locus {
     type Err = Error;
-
-    fn from_str(s: &str) -> Result<Locus, Error> {
-        let re = Regex::new(r"^(.*):([0-9,]+)(-|..)([0-9,]+)$").unwrap();
-        let cap = re.captures(s);
-
-        if cap.is_none() {
-            return Err(anyhow!("Invalid locus: {}", s));
+    fn from_str(value: &str) -> Result<Self, Error> {
+        let (chrom, region) = value
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow!("Invalid locus: {}", value))?;
+        let (start, end) = region
+            .split_once('-')
+            .or_else(|| region.split_once(".."))
+            .ok_or_else(|| anyhow!("Invalid locus: {}", value))?;
+        let start = start
+            .replace(',', "")
+            .parse::<u32>()
+            .context("Invalid locus start")?;
+        let end = end
+            .replace(',', "")
+            .parse::<u32>()
+            .context("Invalid locus end")?;
+        if chrom.is_empty() || start >= end {
+            return Err(anyhow!("Locus requires a chromosome and start < end"));
         }
-
-        let cap = cap.unwrap();
-        let start_s = remove_commas(cap.get(2).unwrap().as_str());
-        let end_s = remove_commas(cap.get(4).unwrap().as_str());
-
-        Ok(Locus {
-            chrom: cap.get(1).unwrap().as_str().to_string(),
-            start: FromStr::from_str(&start_s).unwrap(),
-            end: FromStr::from_str(&end_s).unwrap(),
+        Ok(Self {
+            chrom: chrom.to_owned(),
+            start,
+            end,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn malformed_or_overflowing_regions_return_errors() {
+        for value in [
+            "chr1",
+            ":1-2",
+            "chr1:2-1",
+            "chr1:1-1",
+            "chr1:1xx2",
+            "chr1:4294967296-5000000000",
+        ] {
+            assert!(value.parse::<Locus>().is_err(), "{value}");
+        }
+        assert_eq!(
+            "chr1:1,000..2,000".parse::<Locus>().unwrap(),
+            Locus {
+                chrom: "chr1".into(),
+                start: 1000,
+                end: 2000
+            }
+        );
     }
 }

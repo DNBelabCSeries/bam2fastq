@@ -8,43 +8,105 @@ use anyhow::{anyhow, Error};
 use gzp::{
     deflate::Gzip,
     par::compress::{ParCompress, ParCompressBuilder},
+    syncz::{SyncZ, SyncZBuilder},
+    SyncWriter, ZWriter,
 };
-use once_cell::sync::Lazy;
-use shardio::helper::ThreadProxyWriter;
 use std::collections::HashMap;
-use std::fs::{create_dir, File};
+use std::fs::{create_dir_all, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-// ─── Available system memory (cached once at startup) ─────────────────────
-
-/// Available system memory at startup (bytes).
-pub static AVAILABLE_MEMORY: Lazy<usize> = Lazy::new(get_available_memory);
-
-/// Public accessor for available system memory (used by go() to size caches).
+/// Current available system memory, in bytes (used to size the working budget).
 pub fn get_memory() -> usize {
     get_available_memory()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct ZeroWriter;
+    impl Write for ZeroWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    struct PartialWriter(Vec<u8>);
+    impl Write for PartialWriter {
+        fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+            let size = input.len().min(2);
+            self.0.extend_from_slice(&input[..size]);
+            Ok(size)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn zero_and_partial_writes_are_handled() {
+        let rec = FqRecord {
+            head: b"read/1".to_vec(),
+            seq: b"ACGT".to_vec(),
+            qual: b"IIII".to_vec(),
+        };
+        assert!(FastqWriter::write_rec(&mut ZeroWriter, &rec).is_err());
+        let mut writer = PartialWriter(Vec::new());
+        FastqWriter::write_rec(&mut writer, &rec).unwrap();
+        assert_eq!(writer.0, b"@read/1\nACGT\n+\nIIII\n");
+    }
+    #[test]
+    fn raw_finish_reports_io_errors() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = GenWriter::Raw(BufWriter::new(File::open(file.path()).unwrap()));
+        writer.write_all(b"data").unwrap();
+        assert!(writer.finish().is_err());
+    }
+    #[test]
+    fn macos_memory_uses_real_page_size_and_all_available_page_classes() {
+        assert_eq!(memory_from_vm_stat("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages speculative: 3.\n"), 33 * 16384);
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn get_available_memory() -> usize {
     use std::process::Command;
-    let output = Command::new("vm_stat")
-        .output()
-        .expect("Failed to execute vm_stat");
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if line.contains("Pages free") || line.contains("Pages inactive") {
-                let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() > 1 {
-                    let pages: usize = parts[1].trim().trim_end_matches('.').parse().unwrap_or(0);
-                    return pages * 4096;
-                }
-            }
+    if let Ok(output) = Command::new("vm_stat").output() {
+        if output.status.success() {
+            return memory_from_vm_stat(&String::from_utf8_lossy(&output.stdout));
         }
     }
     1024 * 1024 * 1024
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn memory_from_vm_stat(stdout: &str) -> usize {
+    let page_size = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.split("page size of ").nth(1))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4096);
+    let pages: usize = stdout
+        .lines()
+        .filter(|line| {
+            line.starts_with("Pages free:")
+                || line.starts_with("Pages inactive:")
+                || line.starts_with("Pages speculative:")
+        })
+        .filter_map(|line| {
+            line.split_once(':')
+                .and_then(|(_, count)| count.trim().trim_end_matches('.').parse::<usize>().ok())
+        })
+        .sum();
+    if pages > 0 {
+        pages.saturating_mul(page_size)
+    } else {
+        1024 * 1024 * 1024
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -75,16 +137,18 @@ fn get_available_memory() -> usize {
 /// The `Gz` variant wraps a `BufWriter<ParCompress<Gzip>>`:
 ///   1MB BufWriter → ParCompress (N parallel 64KB blocks) → output file
 ///
-/// The `Raw` variant uses `ThreadProxyWriter<BufWriter<File>>` for uncompressed output.
+/// Raw output uses a BufWriter directly; the pipeline already owns a write thread.
 pub enum GenWriter {
     Gz(BufWriter<ParCompress<Gzip>>),
-    Raw(ThreadProxyWriter<BufWriter<File>>),
+    SyncGz(BufWriter<SyncZ<<Gzip as SyncWriter<BufWriter<File>>>::OutputWriter>>),
+    Raw(BufWriter<File>),
 }
 
 impl Write for GenWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             GenWriter::Gz(bw) => bw.write(buf),
+            GenWriter::SyncGz(bw) => bw.write(buf),
             GenWriter::Raw(w) => w.write(buf),
         }
     }
@@ -92,6 +156,7 @@ impl Write for GenWriter {
     fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
         match self {
             GenWriter::Gz(bw) => bw.write_vectored(bufs),
+            GenWriter::SyncGz(bw) => bw.write_vectored(bufs),
             GenWriter::Raw(w) => w.write_vectored(bufs),
         }
     }
@@ -99,9 +164,33 @@ impl Write for GenWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             GenWriter::Gz(bw) => bw.flush(),
+            GenWriter::SyncGz(bw) => bw.flush(),
             GenWriter::Raw(w) => w.flush(),
         }
     }
+}
+
+impl GenWriter {
+    fn finish(self) -> Result<(), Error> {
+        match self {
+            Self::Raw(mut writer) => writer.flush()?,
+            Self::Gz(mut writer) => {
+                writer.flush()?;
+                writer.get_mut().finish()?;
+            }
+            Self::SyncGz(mut writer) => {
+                writer.flush()?;
+                writer.get_mut().finish()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutputSettings {
+    buffer_bytes: usize,
+    compression_threads: usize,
 }
 
 /// Alias for `GenWriter` used at call sites.
@@ -114,6 +203,7 @@ pub type Bgw = GenWriter;
 pub struct FastqManager {
     pub writers: HashMap<Rg, FastqWriter>,
     pub out_dir: PathBuf,
+    pub memory_budget: usize,
 }
 
 impl FastqManager {
@@ -123,23 +213,35 @@ impl FastqManager {
         _sample_name: String,
         reads_per_fastq: Option<usize>,
         no_compress: bool,
+        memory_budget: usize,
+        compression_budget: usize,
     ) -> Self {
+        let formatter = Arc::new(formatter);
+        let unique: std::collections::HashSet<_> = formatter.rg_spec.values().cloned().collect();
+        let streams = unique.len().max(1)
+            * (2 + usize::from(!formatter.i1_spec.is_empty())
+                + usize::from(!formatter.i2_spec.is_empty()));
+        let settings = OutputSettings {
+            buffer_bytes: (memory_budget / 16 / streams).clamp(4 * 1024, 1024 * 1024),
+            compression_threads: compression_budget / streams,
+        };
         let mut sample_def_paths: HashMap<String, PathBuf> = HashMap::new();
         let mut writers = HashMap::new();
 
-        for (_, &(ref _sample, lane)) in formatter.rg_spec.iter() {
+        for (_sample, lane) in unique {
             let sample = _sample.clone();
             let path = sample_def_paths
                 .entry(sample)
-                .or_insert_with(|| out_dir.join(_sample));
+                .or_insert_with(|| out_dir.join(&_sample));
 
             let writer = FastqWriter::new(
                 path,
-                formatter.clone(),
+                Arc::clone(&formatter),
                 "bam2fastq".to_string(),
-                1,
+                lane,
                 reads_per_fastq,
                 no_compress,
+                settings,
             );
             writers.insert((_sample.clone(), lane), writer);
         }
@@ -147,6 +249,7 @@ impl FastqManager {
         FastqManager {
             writers,
             out_dir: out_dir.to_path_buf(),
+            memory_budget,
         }
     }
 
@@ -158,24 +261,41 @@ impl FastqManager {
         r2: &FqRecord,
         i1: &Option<FqRecord>,
         i2: &Option<FqRecord>,
-    ) {
-        match rg {
-            Some(ref rg) => {
-                if let Some(w) = self.writers.get_mut(rg) {
-                    w.write(r1, r2, i1, i2).expect("Failed to write records");
-                }
-            }
+    ) -> Result<(), Error> {
+        let writer = match rg {
+            Some(rg) => self
+                .writers
+                .get_mut(rg)
+                .ok_or_else(|| anyhow!("Unknown output read group {:?}", rg))?,
+            None if self.writers.len() == 1 => self
+                .writers
+                .values_mut()
+                .next()
+                .ok_or_else(|| anyhow!("No output writer"))?,
             None => {
-                if let Some(w) = self.writers.values_mut().next() {
-                    w.write(r1, r2, i1, i2).expect("Failed to write records");
+                return Err(anyhow!(
+                    "Cannot choose output for missing RG when multiple read groups are present"
+                ))
+            }
+        };
+        writer.write(r1, r2, i1, i2)
+    }
+
+    pub fn finish(&mut self) -> Result<(), Error> {
+        let mut failure = None;
+        for writer in self.writers.values_mut() {
+            if let Err(error) = writer.close_current_writers() {
+                if failure.is_none() {
+                    failure = Some(error);
                 }
             }
         }
+        if let Some(error) = failure {
+            Err(error)
+        } else {
+            Ok(())
+        }
     }
-
-    /// No-op kept for call-site compatibility; writes are now synchronous.
-    #[inline]
-    pub fn flush_buffer(&mut self) {}
 
     pub fn total_written(&self) -> usize {
         self.writers.values().map(|w| w.total_written).sum()
@@ -194,7 +314,7 @@ impl FastqManager {
 /// Manages the actual file handles for one read-group's FASTQ output.
 /// Supports optional chunking via `reads_per_fastq`.
 pub struct FastqWriter {
-    formatter: FormatBamRecords,
+    formatter: Arc<FormatBamRecords>,
     out_dir: PathBuf,
     sample_name: String,
     lane: u32,
@@ -210,16 +330,18 @@ pub struct FastqWriter {
     reads_per_fastq: Option<usize>,
     pub path_sets: Vec<(PathBuf, PathBuf, Option<PathBuf>, Option<PathBuf>)>,
     no_compress: bool,
+    settings: OutputSettings,
 }
 
 impl FastqWriter {
-    pub fn new(
+    fn new(
         out_dir: &Path,
-        formatter: FormatBamRecords,
+        formatter: Arc<FormatBamRecords>,
         sample_name: String,
         lane: u32,
         reads_per_fastq: Option<usize>,
         no_compress: bool,
+        settings: OutputSettings,
     ) -> Self {
         Self {
             formatter,
@@ -236,6 +358,7 @@ impl FastqWriter {
             reads_per_fastq,
             path_sets: vec![],
             no_compress,
+            settings,
         }
     }
 
@@ -304,7 +427,7 @@ impl FastqWriter {
 
     /// Write a FASTQ record using `write_vectored` for maximum IO throughput.
     /// Falls back to `write_all` on partial writes (rare with BufWriter backing).
-    pub fn write_rec(w: &mut Bgw, rec: &FqRecord) -> Result<(), Error> {
+    pub fn write_rec<W: Write>(w: &mut W, rec: &FqRecord) -> Result<(), Error> {
         use std::io::IoSlice;
         let mut slices: [IoSlice<'_>; 7] = [
             IoSlice::new(b"@"),
@@ -318,6 +441,13 @@ impl FastqWriter {
         let mut bufs = &mut slices[..];
         while !bufs.is_empty() {
             let n = w.write_vectored(bufs)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "FASTQ writer returned zero bytes",
+                )
+                .into());
+            }
             let mut remaining = n;
             while remaining > 0 && !bufs.is_empty() {
                 if remaining >= bufs[0].len() {
@@ -359,9 +489,12 @@ impl FastqWriter {
         i1: &Option<FqRecord>,
         i2: &Option<FqRecord>,
     ) -> Result<(), Error> {
-        if self.total_written == 0 {
-            let _ = create_dir(&self.out_dir);
-            self.cycle_writers();
+        if self.reads_per_fastq == Some(0) {
+            return Err(anyhow!("FASTQ chunk size must be positive"));
+        }
+        if self.r1.is_none() || self.reads_per_fastq == Some(self.chunk_written) {
+            create_dir_all(&self.out_dir)?;
+            self.cycle_writers()?;
         }
 
         FastqWriter::try_write_recs(&mut self.r1, r1)?;
@@ -372,15 +505,11 @@ impl FastqWriter {
         self.chunk_written += 1;
         self.total_written += 1;
 
-        if let Some(max_reads) = self.reads_per_fastq {
-            if self.chunk_written == max_reads {
-                self.cycle_writers();
-            }
-        }
         Ok(())
     }
 
-    fn cycle_writers(&mut self) {
+    fn cycle_writers(&mut self) -> Result<(), Error> {
+        self.close_current_writers()?;
         let paths = Self::get_paths(
             &self.out_dir,
             &self.sample_name,
@@ -389,61 +518,75 @@ impl FastqWriter {
             &self.formatter,
             self.no_compress,
         );
-        self.r1 = Some(Self::open_writer(&paths.0, self.no_compress));
-        self.r2 = Some(Self::open_writer(&paths.1, self.no_compress));
+        self.r1 = Some(Self::open_writer(
+            &paths.0,
+            self.no_compress,
+            self.settings,
+        )?);
+        self.r2 = Some(Self::open_writer(
+            &paths.1,
+            self.no_compress,
+            self.settings,
+        )?);
         self.i1 = paths
             .2
             .as_ref()
-            .map(|p| Self::open_writer(p, self.no_compress));
+            .map(|p| Self::open_writer(p, self.no_compress, self.settings))
+            .transpose()?;
         self.i2 = paths
             .3
             .as_ref()
-            .map(|p| Self::open_writer(p, self.no_compress));
+            .map(|p| Self::open_writer(p, self.no_compress, self.settings))
+            .transpose()?;
         self.n_chunks += 1;
         self.chunk_written = 0;
         self.path_sets.push(paths);
+        Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn close_current_writers(&mut self) {
-        Self::close_writer(self.r1.take());
-        Self::close_writer(self.r2.take());
-        Self::close_writer(self.i1.take());
-        Self::close_writer(self.i2.take());
-    }
-
-    #[allow(dead_code)]
-    fn close_writer(w: Option<GenWriter>) {
-        if let Some(mut writer) = w {
-            let _ = writer.flush();
-            drop(writer);
+    pub fn close_current_writers(&mut self) -> Result<(), Error> {
+        let mut failure = None;
+        for writer in [
+            self.r1.take(),
+            self.r2.take(),
+            self.i1.take(),
+            self.i2.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Err(error) = writer.finish() {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            Err(error)
+        } else {
+            Ok(())
         }
     }
 
-    fn open_writer<P: AsRef<Path>>(path: P, no_compress: bool) -> GenWriter {
-        let file = File::create(path).expect("Failed to create output file");
-
-        let available_memory = *AVAILABLE_MEMORY;
-        let out_buf_size = if available_memory < 2 * 1024 * 1024 * 1024 {
-            1 << 21 // 2MB
-        } else {
-            1 << 23 // 8MB
-        };
-
-        if no_compress {
-            GenWriter::Raw(ThreadProxyWriter::new(
-                BufWriter::with_capacity(out_buf_size, file),
-                out_buf_size / 4,
+    fn open_writer<P: AsRef<Path>>(
+        path: P,
+        no_compress: bool,
+        settings: OutputSettings,
+    ) -> Result<GenWriter, Error> {
+        let file = File::create(path)?;
+        let buffered = BufWriter::with_capacity(settings.buffer_bytes, file);
+        Ok(if no_compress {
+            GenWriter::Raw(buffered)
+        } else if settings.compression_threads == 0 {
+            GenWriter::SyncGz(BufWriter::with_capacity(
+                settings.buffer_bytes,
+                SyncZBuilder::<Gzip, _>::new().from_writer(buffered),
             ))
         } else {
-            let in_buf_size = 1 << 20; // 1MB input buffer to gzp
-                                       // gzp is IO-bound: use threads/4 to keep CPU budget for Rayon format work
-            let gzp_threads = (rayon::current_num_threads() / 4).max(1);
-            let gz: ParCompress<Gzip> = ParCompressBuilder::new()
-                .num_threads(gzp_threads)
-                .expect("Failed to initialize parallel gzip compressor")
-                .from_writer(BufWriter::with_capacity(out_buf_size, file));
-            GenWriter::Gz(BufWriter::with_capacity(in_buf_size, gz))
-        }
+            let gz = ParCompressBuilder::<Gzip>::new()
+                .num_threads(settings.compression_threads)?
+                .from_writer(buffered);
+            GenWriter::Gz(BufWriter::with_capacity(settings.buffer_bytes, gz))
+        })
     }
 }

@@ -1,143 +1,129 @@
-//! processing.rs — BAM → FASTQ conversion pipeline
-//!
-//! Contains `proc_single_ended` (streaming, Rayon-parallel) and
-//! `proc_double_ended` (RpCache-based read-pair matching).
-
+//! Streaming conversion with bounded queues and explicit writer completion.
 use crate::formatter::{FormatBamRecords, FormattedReadPair, OutPaths, ReadNum, SerFq, SerFqSort};
 use crate::rpcache::RpCache;
-use crate::writer::{FastqManager, AVAILABLE_MEMORY};
+use crate::writer::FastqManager;
 use anyhow::{anyhow, Context, Error};
 use indicatif::{ProgressBar, ProgressStyle};
-use itertools::Itertools;
 use rayon::prelude::*;
 use rust_htslib::bam::record::Record;
-use shardio::{ShardReader, ShardWriter};
-use std::str;
-use std::sync::mpsc::{self, Receiver, Sender};
+use shardio::ShardReader;
+use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Duration;
 
-// ─── Single-ended processing ───────────────────────────────────────────────
+const BATCH_SIZE: usize = 5_000;
 
-/// Process a single-ended BAM stream.
-///
-/// Pipeline stages (all concurrent via channel):
-/// 1. Main thread: collect BAM records into batches of `BATCH_SIZE`
-/// 2. Rayon `par_iter`: format each batch in parallel across all available cores
-/// 3. Dedicated write thread: receives formatted batches and writes to disk
-pub fn proc_single_ended<I>(
+/// Clear the terminal and stop the tick thread on both success and error.
+struct ProcessingProgress {
+    bar: ProgressBar,
+}
+
+impl ProcessingProgress {
+    fn new() -> Result<Self, Error> {
+        let bar = ProgressBar::new_spinner();
+        bar.set_style(ProgressStyle::default_spinner().template(
+            "{spinner:.green} [{elapsed_precise}] {pos} primary records read ({per_sec}) {msg}",
+        )?);
+        bar.set_message("Reading BAM and formatting FASTQ...");
+        bar.enable_steady_tick(Duration::from_millis(100));
+        Ok(Self { bar })
+    }
+}
+
+impl Drop for ProcessingProgress {
+    fn drop(&mut self) {
+        self.bar.finish_and_clear();
+    }
+}
+
+fn queue_capacity(memory: usize, threads: usize) -> usize {
+    (memory / 16 / (BATCH_SIZE * 1024))
+        .max(1)
+        .min((threads / 2).clamp(1, 8))
+}
+
+fn write_batches(
+    rx: mpsc::Receiver<Vec<FormattedReadPair>>,
+    mut fq: FastqManager,
+) -> Result<FastqManager, Error> {
+    let result = (|| {
+        while let Ok(batch) = rx.recv() {
+            for (rg, r1, r2, i1, i2) in batch {
+                fq.write(&rg, &r1, &r2, &i1, &i2)?;
+            }
+        }
+        Ok::<_, Error>(())
+    })();
+    let finish = fq.finish();
+    result?;
+    finish?;
+    Ok(fq)
+}
+
+pub fn proc_single_ended<I, E>(
     records: I,
     formatter: FormatBamRecords,
     fq: FastqManager,
     num_threads: usize,
 ) -> Result<Vec<OutPaths>, Error>
 where
-    I: Iterator<Item = Result<Record, rust_htslib::errors::Error>>,
+    I: Iterator<Item = Result<Record, E>>,
+    Result<Record, E>: Context<Record, E>,
 {
-    let progress_bar = ProgressBar::new_spinner();
-    progress_bar.set_style(
-        ProgressStyle::default_spinner()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] {pos} reads processed ({per_sec}/s) {msg}",
-            )
-            .map_err(|e| anyhow!("Failed to set progress bar style: {}", e))?
-            .progress_chars("#>-"),
-    );
-    progress_bar.enable_steady_tick(std::time::Duration::from_millis(100));
-
-    // Buffer scales with thread count: more threads → faster format → need bigger buffer
-    // Formula: max(4, threads / 2) e.g. 4 threads→4, 16 threads→8, 32 threads→16
-    let channel_buffer = (num_threads / 2).max(4);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<FormattedReadPair>>(channel_buffer);
-
-    // Dedicated write thread — owns FastqManager so writes never block the formatter
-    let write_thread = std::thread::spawn(move || -> Result<FastqManager, Error> {
-        let mut fq = fq;
-        while let Ok(batch) = rx.recv() {
-            for (rg, r1, r2, i1, i2) in batch {
-                fq.write(&rg, &r1, &r2, &i1, &i2);
+    let progress = ProcessingProgress::new()?;
+    let (tx, rx) = mpsc::sync_channel(queue_capacity(fq.memory_budget, num_threads));
+    let writer = thread::spawn(move || write_batches(rx, fq));
+    let mut observed = 0usize;
+    let producer = (|| {
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        for result in records {
+            let rec = result.context("Error when reading BAM")?;
+            if rec.is_secondary() || rec.is_supplementary() {
+                continue;
+            }
+            observed += 1;
+            batch.push(rec);
+            if batch.len() == BATCH_SIZE {
+                let formatted = batch
+                    .par_iter()
+                    .map(|rec| formatter.format_read(rec))
+                    .collect::<Result<Vec<_>, _>>()?;
+                tx.send(formatted)
+                    .map_err(|_| anyhow!("FASTQ write thread stopped"))?;
+                progress.bar.set_position(observed as u64);
+                batch.clear();
             }
         }
-        fq.flush_buffer();
-        Ok(fq)
-    });
-
-    const BATCH_SIZE: usize = 5_000;
-    let mut batch: Vec<Record> = Vec::with_capacity(BATCH_SIZE);
-    let mut processed_count: u64 = 0;
-
-    for rec_result in records {
-        let rec = rec_result.context("Error when reading BAM")?;
-        if rec.is_secondary() || rec.is_supplementary() {
-            continue;
-        }
-        batch.push(rec);
-
-        if batch.len() >= BATCH_SIZE {
-            let formatted: Vec<FormattedReadPair> = batch
+        if !batch.is_empty() {
+            let formatted = batch
                 .par_iter()
-                .filter_map(|rec| {
-                    formatter
-                        .format_read(rec)
-                        .map_err(|e| eprintln!("Format error: {}", e))
-                        .ok()
-                })
-                .collect();
-
-            processed_count += formatted.len() as u64;
-            progress_bar.set_position(processed_count);
+                .map(|rec| formatter.format_read(rec))
+                .collect::<Result<Vec<_>, _>>()?;
             tx.send(formatted)
-                .map_err(|_| anyhow!("Write thread died unexpectedly"))?;
-            batch.clear();
+                .map_err(|_| anyhow!("FASTQ write thread stopped"))?;
         }
-    }
-
-    // Flush last partial batch
-    if !batch.is_empty() {
-        let formatted: Vec<FormattedReadPair> = batch
-            .par_iter()
-            .filter_map(|rec| {
-                formatter
-                    .format_read(rec)
-                    .map_err(|e| eprintln!("Format error: {}", e))
-                    .ok()
-            })
-            .collect();
-
-        processed_count += formatted.len() as u64;
-        progress_bar.set_position(processed_count);
-        tx.send(formatted)
-            .map_err(|_| anyhow!("Write thread died unexpectedly"))?;
-    }
-
-    drop(tx); // Signal write thread: no more data
-    let fq = write_thread
+        Ok::<_, Error>(())
+    })();
+    progress.bar.set_position(observed as u64);
+    progress
+        .bar
+        .set_message("Closing FASTQ outputs and finishing compression...");
+    drop(tx);
+    let fq = writer
         .join()
-        .map_err(|_| anyhow!("Write thread panicked"))?
-        .context("Write thread error")?;
-
-    progress_bar.finish_with_message(format!("Processed {} reads", processed_count));
-    println!(
-        "Writing finished. \nObserved {} reads. \nWrote {} reads",
-        processed_count,
-        fq.total_written()
-    );
+        .map_err(|_| anyhow!("FASTQ write thread panicked"))??;
+    producer?;
+    drop(progress);
+    println!("Observed {} primary records; wrote {} FASTQ pairs. Invalid records are errors, not silently discarded.", observed, fq.total_written());
     Ok(fq.paths())
 }
 
-// ─── Double-ended processing ───────────────────────────────────────────────
-
-/// Process a paired-end BAM stream.
-///
-/// Phase 1: Read BAM records sequentially, matching R1+R2 pairs via `RpCache`.
-///          Matched pairs are written immediately; orphaned reads go to a shardio temp file.
-/// Phase 2: Read the sorted shardio shard, re-pair orphans, and write remaining pairs.
-///          Writing is pipelined via a dedicated write thread.
 pub fn proc_double_ended<I, E>(
     records: I,
     formatter: FormatBamRecords,
-    mut fq: FastqManager,
+    fq: FastqManager,
     cache_size: usize,
-    retricted_locus: bool,
+    restricted_locus: bool,
     relaxed: bool,
     num_threads: usize,
 ) -> Result<Vec<OutPaths>, Error>
@@ -145,257 +131,203 @@ where
     I: Iterator<Item = Result<Record, E>>,
     Result<Record, E>: Context<Record, E>,
 {
-    let progress_bar = ProgressBar::new_spinner();
-    progress_bar.set_style(
-        ProgressStyle::default_spinner()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] {pos} reads processed ({per_sec}/s) {msg}",
-            )
-            .map_err(|e| anyhow!("Failed to set progress bar style: {}", e))?
-            .progress_chars("#>-"),
-    );
-    progress_bar.enable_steady_tick(std::time::Duration::from_millis(100));
-
-    let temp_file = tempfile::NamedTempFile::new_in(&fq.out_dir)?;
-
-    let available_memory = *AVAILABLE_MEMORY;
-    let shard_count = if available_memory < 2 * 1024 * 1024 * 1024 {
-        16
-    } else {
-        32
-    };
-    let buffer_size = if available_memory < 4 * 1024 * 1024 * 1024 {
-        1024
-    } else {
-        2048
-    };
-
-    // ── Phase 1: sequential BAM scan with async orphan handling ──────────
-    let (total_read_pairs, mut fq) = {
-        let mut rp_cache = RpCache::new(cache_size, relaxed);
-        let w: ShardWriter<SerFq, SerFqSort> =
-            ShardWriter::new(temp_file.path(), shard_count, buffer_size, 1 << 20)?;
-        let sender = w.get_sender();
-        let mut total_read_pairs = 0u64;
-        let mut processed_reads = 0u64;
-
-        let (orphan_tx, orphan_rx): (Sender<Record>, Receiver<Record>) = mpsc::channel();
-        let formatter_clone = formatter.clone();
-        let mut orphan_sender = sender.clone();
-
-        let orphan_handle = thread::spawn(move || -> Result<(), Error> {
-            while let Ok(orphan) = orphan_rx.recv() {
-                let ser = formatter_clone
-                    .bam_rec_to_ser(&orphan)
-                    .map_err(|e| anyhow!("Failed to serialize orphaned read: {}", e))?;
-                orphan_sender.send(ser)?;
-            }
-            Ok(())
-        });
-
-        let formatter_shared = std::sync::Arc::new(formatter.clone());
-
-        for _rec in records {
-            let rec = _rec.context("Error when reading BAM")?;
-            if rec.is_secondary() || rec.is_supplementary() {
-                continue;
-            }
-            processed_reads += 1;
-
-            match (rec.is_first_in_template(), rec.is_last_in_template()) {
-                (false, false) => {
-                    return Err(anyhow!(
-                        "Not single-end read {}",
-                        str::from_utf8(rec.qname())
-                            .map_err(|e| anyhow!("Invalid read name UTF-8: {}", e))?
-                    ))
+    let progress = ProcessingProgress::new()?;
+    let memory = fq.memory_budget;
+    let temporary = tempfile::NamedTempFile::new_in(&fq.out_dir)?;
+    let temporary_path = temporary.path().to_owned();
+    let formatter = Arc::new(formatter);
+    let (tx, rx) = mpsc::sync_channel(queue_capacity(memory, num_threads));
+    let writer = thread::spawn(move || write_batches(rx, fq));
+    let (orphan_tx, orphan_rx) = mpsc::sync_channel::<Record>((memory / 32 / 1024).clamp(32, 4096));
+    let orphan_formatter = Arc::clone(&formatter);
+    let orphan_worker = thread::spawn(move || -> Result<usize, Error> {
+        // Allocate sorting buffers only when the first orphan actually arrives.
+        let mut shard_writer: Option<shardio::ShardWriter<SerFq, SerFqSort>> = None;
+        let mut sender: Option<shardio::ShardSender<SerFq, SerFqSort>> = None;
+        let mut count = 0;
+        let result = (|| {
+            while let Ok(record) = orphan_rx.recv() {
+                if shard_writer.is_none() {
+                    let item_buffer = (memory / 8 / 512).clamp(32, 65_536);
+                    let shard = shardio::ShardWriter::new(
+                        &temporary_path,
+                        32,
+                        item_buffer.min(1024),
+                        item_buffer,
+                    )?;
+                    sender = Some(shard.get_sender());
+                    shard_writer = Some(shard);
                 }
-                (true, true) => {
-                    return Err(anyhow!(
-                        "Read has both r1 and r2 flags: {}",
-                        str::from_utf8(rec.qname())
-                            .map_err(|e| anyhow!("Invalid read name UTF-8: {}", e))?
-                    ))
-                }
-                (true, false) => total_read_pairs += 1,
-                (false, true) => (),
+                let record = orphan_formatter
+                    .bam_rec_to_ser(&record)
+                    .context("Failed to serialize orphaned read")?;
+                sender
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("Missing shard sender"))?
+                    .send(record)?;
+                count += 1;
             }
-
-            let tid = rec.tid();
-            let pos = rec.pos();
-
-            if let Some((r1, r2)) = rp_cache.cache_rec(rec) {
-                let (rg, fq1, fq2, fq_i1, fq_i2) = formatter_shared
-                    .format_read_pair(&r1, &r2)
-                    .map_err(|e| anyhow!("Failed to format read pair: {}", e))?;
-                fq.write(&rg, &fq1, &fq2, &fq_i1, &fq_i2);
-            }
-
-            if rp_cache.len() > cache_size * 3 / 4 {
-                for orphan in rp_cache.clear_orphans(tid, pos) {
-                    orphan_tx
-                        .send(orphan)
-                        .map_err(|e| anyhow!("Failed to send orphan: {}", e))?;
-                }
-            }
-
-            if processed_reads % 10_000 == 0 {
-                progress_bar.set_position(processed_reads);
-            }
-        }
-
-        progress_bar.set_message("Processing remaining orphaned reads...");
-        for (_, orphan) in rp_cache.cache.drain() {
-            orphan_tx
-                .send(orphan)
-                .map_err(|e| anyhow!("Failed to send orphan: {}", e))?;
-        }
-
-        drop(orphan_tx);
-        orphan_handle
-            .join()
-            .map_err(|e| anyhow!("Orphan processing thread failed: {:?}", e))??;
-
-        progress_bar.finish_with_message(format!(
-            "Processed {} reads, found {} read pairs",
-            processed_reads, total_read_pairs
-        ));
-        (total_read_pairs, fq)
-    };
-
-    // ── Phase 2: read sorted orphan shard, re-pair, write ────────────────
-    let write_progress = ProgressBar::new_spinner();
-    write_progress.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.blue} [{elapsed_precise}] Writing orphan FASTQ files... {msg}")
-            .map_err(|e| anyhow!("Failed to set progress bar style: {}", e))?
-            .progress_chars("#>-"),
-    );
-    write_progress.enable_steady_tick(std::time::Duration::from_millis(100));
-
-    let reader = ShardReader::<SerFq, SerFqSort>::open(temp_file.path())?;
-    let mut ncached = 0usize;
-
-    let channel_buffer = (num_threads / 2).max(4);
-    type PairBatch = Vec<(SerFq, SerFq)>;
-    let (pair_tx, pair_rx) = std::sync::mpsc::sync_channel::<PairBatch>(channel_buffer);
-
-    let write_thread = std::thread::spawn(move || -> FastqManager {
-        while let Ok(pairs) = pair_rx.recv() {
-            for (r1, r2) in pairs {
-                fq.write(&r1.read_group, &r1.rec, &r2.rec, &r1.i1, &r1.i2);
-            }
-        }
-        fq.flush_buffer();
-        fq
+            Ok::<_, Error>(())
+        })();
+        // Close senders before the writer, including when serialization failed.
+        let sender_result = sender.as_mut().map(|sender| sender.finished()).transpose();
+        drop(sender);
+        let shard_result = shard_writer
+            .as_mut()
+            .map(|writer| writer.finish())
+            .transpose();
+        result?;
+        sender_result?;
+        shard_result?;
+        Ok(count)
     });
 
-    let reader_iter = reader.iter()?;
-    let chunk_groups = reader_iter.chunk_by(|x| x.as_ref().ok().map(|x| x.header_key.clone()));
-
-    let mut chunk_batch: Vec<Vec<SerFq>> = Vec::new();
-    const CHUNK_BATCH_SIZE: usize = 1000;
-
-    for (_, items) in &chunk_groups {
-        let item_vec: Result<Vec<SerFq>, _> = items.collect();
-        let item_vec = item_vec?;
-
-        if item_vec.len() != 2 && !retricted_locus {
-            let header = str::from_utf8(&item_vec[0].rec.head)
-                .map_err(|e| anyhow!("Invalid UTF-8 in read header: {}", e))?;
-            if !relaxed {
-                return Err(anyhow!(
-                    "Didn't find both records for a paired end read. \
-                     Is your BAM file complete?\nRead name of unpaired record: {}",
-                    header
-                ));
-            } else {
-                println!(
-                    "Didn't find both records for a paired end read. \
-                     Skipping. Read name: {}",
-                    header
-                );
-                continue;
-            }
-        }
-        if item_vec.len() != 2 && retricted_locus {
-            continue;
-        }
-
-        chunk_batch.push(item_vec);
-
-        if chunk_batch.len() >= CHUNK_BATCH_SIZE {
-            let batch = std::mem::take(&mut chunk_batch);
-            let processed_pairs: PairBatch = batch
-                .into_par_iter()
-                .map(|mut item_vec| {
-                    if item_vec[0].read_num == ReadNum::R1 {
-                        (item_vec.swap_remove(0), item_vec.swap_remove(0))
-                    } else {
-                        (item_vec.swap_remove(1), item_vec.swap_remove(0))
-                    }
-                })
-                .collect();
-
-            ncached += processed_pairs.len();
-            pair_tx.send(processed_pairs).ok();
-
-            if ncached % 10_000 == 0 {
-                write_progress.set_message(format!("Written {} read pairs", ncached));
-            }
-        }
-    }
-
-    // Flush remaining
-    if !chunk_batch.is_empty() {
-        let processed_pairs: PairBatch = chunk_batch
-            .into_par_iter()
-            .map(|mut item_vec| {
-                if item_vec.len() == 2 {
-                    if item_vec[0].read_num == ReadNum::R1 {
-                        (item_vec.swap_remove(0), item_vec.swap_remove(0))
-                    } else {
-                        (item_vec.swap_remove(1), item_vec.swap_remove(0))
-                    }
-                } else {
-                    let read = item_vec.swap_remove(0);
-                    use crate::formatter::{FqRecord, ReadNum as Rn};
-                    let dummy_r2 = SerFq {
-                        read_group: read.read_group.clone(),
-                        header_key: read.header_key.clone(),
-                        rec: FqRecord {
-                            head: read.rec.head.clone(),
-                            seq: Vec::new(),
-                            qual: Vec::new(),
-                        },
-                        read_num: Rn::R2,
-                        i1: None,
-                        i2: None,
-                    };
-                    (read, dummy_r2)
+    let producer = (|| -> Result<(usize, usize, usize, usize), Error> {
+        let mut cache = RpCache::new(cache_size, relaxed);
+        let mut batch: Vec<(Record, Record)> = Vec::with_capacity(BATCH_SIZE);
+        let mut observed = 0;
+        let scan_result = (|| {
+            for result in records {
+                let rec = result.context("Error when reading BAM")?;
+                if rec.is_secondary() || rec.is_supplementary() {
+                    continue;
                 }
-            })
-            .collect();
-
-        ncached += processed_pairs.len();
-        pair_tx.send(processed_pairs).ok();
-    }
-
-    drop(pair_tx);
-    let fq = write_thread
+                observed += 1;
+                if observed % 10_000 == 0 {
+                    progress.bar.set_position(observed as u64);
+                }
+                if !rec.is_paired() || rec.is_first_in_template() == rec.is_last_in_template() {
+                    return Err(anyhow!(
+                        "Invalid paired-end flags on read {}",
+                        String::from_utf8_lossy(rec.qname())
+                    ));
+                }
+                let tid = rec.tid();
+                let pos = rec.pos();
+                if let Some(pair) = cache.cache_rec(rec)? {
+                    batch.push(pair);
+                }
+                if batch.len() == BATCH_SIZE {
+                    let formatted = batch
+                        .par_iter()
+                        .map(|(r1, r2)| formatter.format_read_pair(r1, r2))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    tx.send(formatted)
+                        .map_err(|_| anyhow!("FASTQ write thread stopped"))?;
+                    batch.clear();
+                }
+                if cache.len() > cache.cache_size * 3 / 4 {
+                    for orphan in cache.clear_orphans(tid, pos) {
+                        orphan_tx
+                            .send(orphan)
+                            .map_err(|_| anyhow!("Orphan serialization thread stopped"))?;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let formatted = batch
+                    .par_iter()
+                    .map(|(r1, r2)| formatter.format_read_pair(r1, r2))
+                    .collect::<Result<Vec<_>, _>>()?;
+                tx.send(formatted)
+                    .map_err(|_| anyhow!("FASTQ write thread stopped"))?;
+            }
+            progress.bar.set_position(observed as u64);
+            progress
+                .bar
+                .set_message("Sorting remaining orphaned reads...");
+            for (_, orphan) in cache.cache.drain() {
+                orphan_tx
+                    .send(orphan)
+                    .map_err(|_| anyhow!("Orphan serialization thread stopped"))?;
+            }
+            Ok::<_, Error>(())
+        })();
+        drop(batch);
+        drop(orphan_tx);
+        let orphan_count = orphan_worker
+            .join()
+            .map_err(|_| anyhow!("Orphan serialization thread panicked"))??;
+        scan_result?;
+        let invalid = cache.skipped_invalid_records;
+        drop(cache);
+        let mut cached_pairs = 0;
+        let mut skipped_unpaired = 0;
+        if orphan_count != 0 {
+            progress
+                .bar
+                .set_message("Recovering orphaned read pairs...");
+            let reader = ShardReader::<SerFq, SerFqSort>::open(temporary.path())?;
+            let mut iter = reader.iter()?.peekable();
+            let mut batch = Vec::with_capacity(BATCH_SIZE);
+            while let Some(first) = iter.next() {
+                let first = first?;
+                let mut second = None;
+                let mut count = 1;
+                while iter.peek().is_some_and(|record| {
+                    record
+                        .as_ref()
+                        .map_or(true, |rec| rec.header_key == first.header_key)
+                }) {
+                    let rec = iter
+                        .next()
+                        .ok_or_else(|| anyhow!("Missing sorted record"))??;
+                    count += 1;
+                    if count == 2 {
+                        second = Some(rec);
+                    }
+                }
+                let valid_pair = count == 2
+                    && second
+                        .as_ref()
+                        .is_some_and(|second| second.read_num != first.read_num);
+                if !valid_pair {
+                    if !relaxed && !restricted_locus {
+                        return Err(anyhow!(
+                            "Did not find exactly one R1 and R2 for read {} ({} records)",
+                            String::from_utf8_lossy(&first.header_key),
+                            count
+                        ));
+                    }
+                    skipped_unpaired += count;
+                    continue;
+                }
+                let second = second.ok_or_else(|| anyhow!("Missing mate"))?;
+                let (r1, r2) = if first.read_num == ReadNum::R1 {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                batch.push((r1.read_group, r1.rec, r2.rec, r1.i1, r1.i2));
+                cached_pairs += 1;
+                if batch.len() == BATCH_SIZE {
+                    tx.send(std::mem::replace(
+                        &mut batch,
+                        Vec::with_capacity(BATCH_SIZE),
+                    ))
+                    .map_err(|_| anyhow!("FASTQ write thread stopped"))?;
+                    progress.bar.set_message(format!(
+                        "Recovering orphaned reads: {} pairs recovered...",
+                        cached_pairs
+                    ));
+                }
+            }
+            if !batch.is_empty() {
+                tx.send(batch)
+                    .map_err(|_| anyhow!("FASTQ write thread stopped"))?;
+            }
+        }
+        Ok((observed, cached_pairs, skipped_unpaired, invalid))
+    })();
+    progress
+        .bar
+        .set_message("Closing FASTQ outputs and finishing compression...");
+    drop(tx);
+    let fq = writer
         .join()
-        .map_err(|_| anyhow!("Write thread panicked"))?;
-
-    write_progress.finish_with_message(format!(
-        "Completed! Written {} read pairs (Parallel)",
-        ncached
-    ));
-    println!(
-        "Writing finished. \nObserved {} unique read ids. \nWrote {} read pairs ({} cached) using {} threads",
-        total_read_pairs,
-        fq.total_written(),
-        ncached,
-        num_threads
-    );
+        .map_err(|_| anyhow!("FASTQ write thread panicked"))??;
+    let (observed, cached, unpaired, invalid) = producer?;
+    drop(progress);
+    println!("Observed {} primary records; wrote {} read pairs ({} recovered from temporary sorting); skipped {} unmatched records and {} invalid mate records.", observed, fq.total_written(), cached, unpaired, invalid);
     Ok(fq.paths())
 }
