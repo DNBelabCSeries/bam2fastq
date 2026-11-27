@@ -44,7 +44,7 @@ pub struct FqRecord {
     pub qual: Vec<u8>,
 }
 
-/// Whether a read is R1 or R2 in a pair.
+/// Whether a BAM record is the original R1 or R2 in a pair.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub enum ReadNum {
     R1,
@@ -73,12 +73,31 @@ impl SortKey<SerFq> for SerFqSort {
     }
 }
 
-/// One entry in a read spec: either BAM tags, N padding, or the raw read sequence.
+/// BAM library format / reconstruction rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatKind {
+    CdnaC4,
+    CdnaC6,
+    OligoC4,
+    OligoC6,
+    Atac,
+    Crispr,
+}
+
+/// One entry in a read spec: either BAM tags, a tag slice, N padding, or the raw read sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpecEntry {
     Tags(String, String),
     /// Both tags must exist and contain matching sequence/quality lengths.
     RequiredTags(String, String),
+    /// Slice `[start..end)` of a required tag pair whose total length must equal `expected_len`.
+    RequiredTagSlice {
+        seq_tag: String,
+        qual_tag: String,
+        start: usize,
+        end: usize,
+        expected_len: usize,
+    },
     #[allow(dead_code)]
     Ns(usize),
     Read,
@@ -87,6 +106,9 @@ pub enum SpecEntry {
 /// Holds all configuration needed to convert BAM records to FASTQ records.
 #[derive(Debug, Clone)]
 pub struct FormatBamRecords {
+    pub kind: FormatKind,
+    pub swap_r1_r2: bool,
+    pub reject_c6_cdna: bool,
     pub rg_spec: HashMap<String, Rg>,
     pub r1_spec: Vec<SpecEntry>,
     pub r2_spec: Vec<SpecEntry>,
@@ -139,6 +161,9 @@ impl FormatBamRecords {
     /// appended because it can originate from either read.
     pub fn oligohead<R: bam::Read>(reader: &R) -> FormatBamRecords {
         FormatBamRecords {
+            kind: FormatKind::OligoC4,
+            swap_r1_r2: false,
+            reject_c6_cdna: false,
             rg_spec: Self::parse_rgs(reader),
             r1_spec: vec![SpecEntry::RequiredTags("CR".into(), "CY".into())],
             r2_spec: vec![SpecEntry::Read],
@@ -149,16 +174,22 @@ impl FormatBamRecords {
         }
     }
 
+    pub fn is_unpaired_only(&self) -> bool {
+        matches!(
+            self.kind,
+            FormatKind::CdnaC6 | FormatKind::OligoC4 | FormatKind::OligoC6 | FormatKind::Crispr
+        )
+    }
+
     pub fn is_oligo(&self) -> bool {
-        self.r1_spec
-            .iter()
-            .any(|entry| matches!(entry, SpecEntry::RequiredTags(..)))
+        matches!(self.kind, FormatKind::OligoC4 | FormatKind::OligoC6)
     }
 
     /// C6 has three ten-base cell-barcode segments and a ten-base R1 UMI.
     /// R2 is already complete, including its second UMI at bases 1–10.
     pub fn oligo_c6head<R: bam::Read>(reader: &R) -> FormatBamRecords {
         let mut formatter = Self::oligohead(reader);
+        formatter.kind = FormatKind::OligoC6;
         formatter
             .r1_spec
             .push(SpecEntry::RequiredTags("UR".into(), "UY".into()));
@@ -166,9 +197,12 @@ impl FormatBamRecords {
     }
 
     fn is_c6_oligo(&self) -> bool {
-        self.r1_spec
-            .iter()
-            .any(|entry| matches!(entry, SpecEntry::RequiredTags(tag, _) if tag == "UR"))
+        self.kind == FormatKind::OligoC6
+    }
+
+    pub fn with_swap_r1_r2(mut self, swap: bool) -> Self {
+        self.swap_r1_r2 = swap;
+        self
     }
 
     fn required_tag_pair<'a>(
@@ -180,7 +214,7 @@ impl FormatBamRecords {
             match rec.aux(tag.as_bytes()) {
                 Ok(Aux::String(value)) => Ok(value.as_bytes()),
                 _ => Err(anyhow!(
-                    "Missing or invalid oligo string tag {} on read {}",
+                    "Missing or invalid string tag {} on read {}",
                     tag,
                     String::from_utf8_lossy(rec.qname())
                 )),
@@ -190,7 +224,7 @@ impl FormatBamRecords {
         let qual = get(qual_tag)?;
         if seq.is_empty() || seq.len() != qual.len() {
             return Err(anyhow!(
-                "Invalid oligo tags {}/{} on read {}: sequences and qualities must be nonempty and have equal lengths",
+                "Invalid tags {}/{} on read {}: sequences and qualities must be nonempty and have equal lengths",
                 seq_tag, qual_tag, String::from_utf8_lossy(rec.qname())
             ));
         }
@@ -204,10 +238,6 @@ impl FormatBamRecords {
         Ok((seq, qual))
     }
 
-    pub fn c4head<R: bam::Read>(reader: &R) -> FormatBamRecords {
-        Self::c4head_with_pairing(reader, false)
-    }
-
     pub fn c4head_with_pairing<R: bam::Read>(reader: &R, paired: bool) -> FormatBamRecords {
         let mut r1_spec = vec![
             SpecEntry::Tags("CR".into(), "CY".into()),
@@ -217,8 +247,90 @@ impl FormatBamRecords {
             r1_spec.push(SpecEntry::Read);
         }
         FormatBamRecords {
+            kind: FormatKind::CdnaC4,
+            swap_r1_r2: false,
+            reject_c6_cdna: false,
             rg_spec: Self::parse_rgs(reader),
             r1_spec,
+            r2_spec: vec![SpecEntry::Read],
+            i1_spec: vec![],
+            i2_spec: vec![],
+            rename: None,
+            order: [1, 2, 0, 0],
+        }
+    }
+
+    pub fn has_c6_cdna_tags(rec: &Record) -> bool {
+        matches!(rec.aux(b"CR"), Ok(Aux::String(s)) if s.len() == 40)
+            && matches!(rec.aux(b"UR"), Ok(Aux::String(s)) if s.len() == 10)
+    }
+
+    /// C6 cDNA BAM stores CR (30bp CB + 10bp ProbeBC) and UR (10bp UMI);
+    /// reconstruct compact C6 darkreaction R1 = CR[0..30] + UR(10) + CR[30..40].
+    pub fn c6_cdna_head<R: bam::Read>(reader: &R) -> FormatBamRecords {
+        FormatBamRecords {
+            kind: FormatKind::CdnaC6,
+            swap_r1_r2: false,
+            reject_c6_cdna: false,
+            rg_spec: Self::parse_rgs(reader),
+            r1_spec: vec![
+                SpecEntry::RequiredTagSlice {
+                    seq_tag: "CR".into(),
+                    qual_tag: "CY".into(),
+                    start: 0,
+                    end: 30,
+                    expected_len: 40,
+                },
+                SpecEntry::RequiredTagSlice {
+                    seq_tag: "UR".into(),
+                    qual_tag: "UY".into(),
+                    start: 0,
+                    end: 10,
+                    expected_len: 10,
+                },
+                SpecEntry::RequiredTagSlice {
+                    seq_tag: "CR".into(),
+                    qual_tag: "CY".into(),
+                    start: 30,
+                    end: 40,
+                    expected_len: 40,
+                },
+            ],
+            r2_spec: vec![SpecEntry::Read],
+            i1_spec: vec![],
+            i2_spec: vec![],
+            rename: None,
+            order: [1, 2, 0, 0],
+        }
+    }
+
+    /// CRISPR BAM stores full original R1 in 1R/1Y and R2 (guide read) in SEQ/QUAL.
+    pub fn crispr_head<R: bam::Read>(reader: &R) -> FormatBamRecords {
+        FormatBamRecords {
+            kind: FormatKind::Crispr,
+            swap_r1_r2: false,
+            reject_c6_cdna: false,
+            rg_spec: Self::parse_rgs(reader),
+            r1_spec: vec![SpecEntry::RequiredTags("1R".into(), "1Y".into())],
+            r2_spec: vec![SpecEntry::Read],
+            i1_spec: vec![],
+            i2_spec: vec![],
+            rename: None,
+            order: [1, 2, 0, 0],
+        }
+    }
+
+    /// ATAC BAM (custom chromap) is paired-end with CR/CY tags and untrimmed genomic reads.
+    pub fn atac_head<R: bam::Read>(reader: &R) -> FormatBamRecords {
+        FormatBamRecords {
+            kind: FormatKind::Atac,
+            swap_r1_r2: false,
+            reject_c6_cdna: false,
+            rg_spec: Self::parse_rgs(reader),
+            r1_spec: vec![
+                SpecEntry::RequiredTags("CR".into(), "CY".into()),
+                SpecEntry::Read,
+            ],
             r2_spec: vec![SpecEntry::Read],
             i1_spec: vec![],
             i2_spec: vec![],
@@ -315,49 +427,34 @@ impl FormatBamRecords {
 
     /// Convert a BAM record to a `SerFq` (for internal paired-end caching).
     pub fn bam_rec_to_ser(&self, rec: &Record) -> Result<SerFq, Error> {
-        Ok(
-            match (rec.is_first_in_template(), rec.is_last_in_template()) {
-                (true, false) => SerFq {
-                    header_key: rec.qname().to_vec(),
-                    read_group: self.find_rg(rec),
-                    read_num: ReadNum::R1,
-                    rec: self.bam_rec_to_fq(rec, &self.r1_spec, self.order[0])?,
-                    i1: if !self.i1_spec.is_empty() {
-                        Some(self.bam_rec_to_fq(rec, &self.i1_spec, self.order[2])?)
-                    } else {
-                        None
-                    },
-                    i2: if !self.i2_spec.is_empty() {
-                        Some(self.bam_rec_to_fq(rec, &self.i2_spec, self.order[3])?)
-                    } else {
-                        None
-                    },
-                },
-                (false, true) => SerFq {
-                    header_key: rec.qname().to_vec(),
-                    read_group: self.find_rg(rec),
-                    read_num: ReadNum::R2,
-                    rec: self.bam_rec_to_fq(rec, &self.r2_spec, self.order[1])?,
-                    i1: if !self.i1_spec.is_empty() {
-                        Some(self.bam_rec_to_fq(rec, &self.i1_spec, self.order[2])?)
-                    } else {
-                        None
-                    },
-                    i2: if !self.i2_spec.is_empty() {
-                        Some(self.bam_rec_to_fq(rec, &self.i2_spec, self.order[3])?)
-                    } else {
-                        None
-                    },
-                },
-                _ => {
-                    return Err(anyhow!(
-                        "Not a valid read pair: is_first={}, is_last={}",
-                        rec.is_first_in_template(),
-                        rec.is_last_in_template()
-                    ));
-                }
+        let (read_num, spec, index) = match (rec.is_first_in_template(), rec.is_last_in_template())
+        {
+            (true, false) => (ReadNum::R1, &self.r1_spec, 0),
+            (false, true) => (ReadNum::R2, &self.r2_spec, 1),
+            (first, last) => {
+                return Err(anyhow!(
+                    "Not a valid read pair: is_first={first}, is_last={last}"
+                ));
+            }
+        };
+        let output_index = if self.swap_r1_r2 { 1 - index } else { index };
+        let is_r1 = read_num == ReadNum::R1;
+        Ok(SerFq {
+            header_key: rec.qname().to_vec(),
+            read_group: if is_r1 { self.find_rg(rec) } else { None },
+            read_num,
+            rec: self.bam_rec_to_fq(rec, spec, self.order[output_index])?,
+            i1: if is_r1 && !self.i1_spec.is_empty() {
+                Some(self.bam_rec_to_fq(rec, &self.i1_spec, self.order[2])?)
+            } else {
+                None
             },
-        )
+            i2: if is_r1 && !self.i2_spec.is_empty() {
+                Some(self.bam_rec_to_fq(rec, &self.i2_spec, self.order[3])?)
+            } else {
+                None
+            },
+        })
     }
 
     fn fetch_tag(rec: &Record, tag: &str, last_tag: bool, dest: &mut Vec<u8>) -> Result<(), Error> {
@@ -396,9 +493,16 @@ impl FormatBamRecords {
         spec: &[SpecEntry],
         read_number: u32,
     ) -> Result<FqRecord, Error> {
-        if self.is_oligo() && rec.is_paired() {
+        if self.is_unpaired_only() && rec.is_paired() {
+            if self.is_oligo() {
+                return Err(anyhow!(
+                    "Oligo mode expects one unpaired R2 BAM record per fragment, but read {} is paired",
+                    String::from_utf8_lossy(rec.qname())
+                ));
+            }
             return Err(anyhow!(
-                "Oligo mode expects one unpaired R2 BAM record per fragment, but read {} is paired",
+                "{:?} mode expects unpaired BAM records, but read {} is paired",
+                self.kind,
                 String::from_utf8_lossy(rec.qname())
             ));
         }
@@ -434,6 +538,26 @@ impl FormatBamRecords {
                     let (seq, qual) = Self::required_tag_pair(rec, read_tag, qv_tag)?;
                     read.extend_from_slice(seq);
                     qv.extend_from_slice(qual);
+                }
+                SpecEntry::RequiredTagSlice {
+                    ref seq_tag,
+                    ref qual_tag,
+                    start,
+                    end,
+                    expected_len,
+                } => {
+                    let (seq, qual) = Self::required_tag_pair(rec, seq_tag, qual_tag)?;
+                    if seq.len() != expected_len {
+                        return Err(anyhow!(
+                            "Tag {} on read {} must have length {}, got {}",
+                            seq_tag,
+                            String::from_utf8_lossy(rec.qname()),
+                            expected_len,
+                            seq.len()
+                        ));
+                    }
+                    read.extend_from_slice(&seq[start..end]);
+                    qv.extend_from_slice(&qual[start..end]);
                 }
                 SpecEntry::Ns(len) => {
                     for _ in 0..len {
@@ -480,8 +604,23 @@ impl FormatBamRecords {
         r1_rec: &Record,
         r2_rec: &Record,
     ) -> Result<FormattedReadPair, Error> {
-        let r1 = self.bam_rec_to_fq(r1_rec, &self.r1_spec, self.order[0])?;
-        let r2 = self.bam_rec_to_fq(r2_rec, &self.r2_spec, self.order[1])?;
+        let r1_num = if self.swap_r1_r2 {
+            self.order[1]
+        } else {
+            self.order[0]
+        };
+        let r2_num = if self.swap_r1_r2 {
+            self.order[0]
+        } else {
+            self.order[1]
+        };
+        let logical_r1 = self.bam_rec_to_fq(r1_rec, &self.r1_spec, r1_num)?;
+        let logical_r2 = self.bam_rec_to_fq(r2_rec, &self.r2_spec, r2_num)?;
+        let (r1, r2) = if self.swap_r1_r2 {
+            (logical_r2, logical_r1)
+        } else {
+            (logical_r1, logical_r2)
+        };
         let i1 = if !self.i1_spec.is_empty() {
             Some(self.bam_rec_to_fq(r1_rec, &self.i1_spec, self.order[2])?)
         } else {
@@ -496,17 +635,33 @@ impl FormatBamRecords {
     }
 
     pub fn format_read(&self, rec: &Record) -> Result<FormattedReadPair, Error> {
+        if self.reject_c6_cdna && Self::has_c6_cdna_tags(rec) {
+            return Err(anyhow!(
+                "Mixed C4 and C6 cDNA records: read {} has C6 tags (CR=40, UR=10) after C4 RNA was auto-detected. Split the BAM by layout or pass --format explicitly",
+                String::from_utf8_lossy(rec.qname())
+            ));
+        }
         if self.is_oligo()
             && !self.is_c6_oligo()
             && (rec.aux(b"U2").is_ok() || rec.aux(b"Y2").is_ok())
         {
             return Err(anyhow!(
-                "Double-UMI oligo tags found on read {}. For C6 (UMI1 on R1, UMI2 at R2 bases 1-10), use --oligo-layout c6; other layouts need their own reconstruction rules",
+                "Double-UMI oligo tags found on read {}. For C6 (UMI1 on R1, UMI2 at R2 bases 1-10), use --format c6-oligo; other layouts need their own reconstruction rules",
                 String::from_utf8_lossy(rec.qname())
             ));
         }
-        let r1 = self.bam_rec_to_fq(rec, &self.r1_spec, self.order[0])?;
-        let r2 = self.bam_rec_to_fq(rec, &self.r2_spec, self.order[1])?;
+        let r1_num = if self.swap_r1_r2 {
+            self.order[1]
+        } else {
+            self.order[0]
+        };
+        let r2_num = if self.swap_r1_r2 {
+            self.order[0]
+        } else {
+            self.order[1]
+        };
+        let logical_r1 = self.bam_rec_to_fq(rec, &self.r1_spec, r1_num)?;
+        let logical_r2 = self.bam_rec_to_fq(rec, &self.r2_spec, r2_num)?;
         if self.is_c6_oligo() {
             let (barcode, _) = Self::required_tag_pair(rec, "CR", "CY")?;
             let (umi1, _) = Self::required_tag_pair(rec, "UR", "UY")?;
@@ -520,13 +675,18 @@ impl FormatBamRecords {
                     umi2.len()
                 ));
             }
-            if !r2.seq.starts_with(umi2) || !r2.qual.starts_with(umi2_qual) {
+            if !logical_r2.seq.starts_with(umi2) || !logical_r2.qual.starts_with(umi2_qual) {
                 return Err(anyhow!(
                     "C6 oligo U2/Y2 do not match R2 bases/qualities 1-10 on read {}",
                     String::from_utf8_lossy(rec.qname())
                 ));
             }
         }
+        let (r1, r2) = if self.swap_r1_r2 {
+            (logical_r2, logical_r1)
+        } else {
+            (logical_r1, logical_r2)
+        };
         let i1 = if !self.i1_spec.is_empty() {
             Some(self.bam_rec_to_fq(rec, &self.i1_spec, self.order[2])?)
         } else {

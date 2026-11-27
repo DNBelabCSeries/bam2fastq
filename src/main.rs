@@ -1,6 +1,6 @@
 //! main.rs — Entry point and orchestration for bam2fastq
 //!
-//! This binary converts C4 RNA and c4_oligo BAM files to FASTQ format.
+//! This binary converts C4/C6 RNA, oligo, ATAC, and CRISPR BAM files to FASTQ format.
 //! The heavy logic lives in the submodules below:
 //!   - `formatter` — BAM record → FqRecord conversion
 //!   - `writer`    — FASTQ file management (GenWriter, FastqManager)
@@ -26,25 +26,34 @@ use writer::FastqManager;
 // ─── CLI arguments ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum LibraryType {
+pub(crate) enum BamFormat {
     Auto,
-    #[value(name = "cDNA")]
-    Cdna,
-    Oligo,
+    #[value(name = "c4-rna")]
+    C4Rna,
+    #[value(name = "c6-rna")]
+    C6Rna,
+    #[value(name = "c4-oligo")]
+    C4Oligo,
+    #[value(name = "c6-oligo")]
+    C6Oligo,
+    Atac,
+    Crispr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OligoLayout {
+pub(crate) enum ReadOrder {
     Auto,
-    C4,
-    C6,
+    #[value(name = "R1R2")]
+    R1R2,
+    #[value(name = "R2R1")]
+    R2R1,
 }
 
 #[derive(Parser, Debug, Clone)]
 #[command(
     author,
     version,
-    about = "BAM to FASTQ Converter for cDNA and oligo data",
+    about = "BAM to FASTQ Converter for C4/C6 RNA, oligo, ATAC, and CRISPR data",
     long_about = None
 )]
 pub struct Args {
@@ -59,69 +68,80 @@ pub struct Args {
     )]
     outputpath: String,
 
-    /// BAM library format; auto checks c4_oligo program metadata and oligo tags.
-    #[arg(long, value_enum, ignore_case = true, default_value_t = LibraryType::Auto)]
-    library_type: LibraryType,
-
-    /// Oligo layout (default: auto): c4 barcode only or c6 barcode plus R1 UMI.
-    #[arg(long, value_enum, default_value = "auto")]
-    oligo_layout: Option<OligoLayout>,
-
-    /// Number of CPU threads to use
+    /// BAM format preset; auto checks @PG/@RG headers and BAM tags
     #[arg(
-        short = 't',
         long,
-        value_name = "THREADS",
-        default_value_t = num_cpus::get(),
-        help = "Number of CPU threads for parallel processing (default: all available cores)"
+        help_heading = "Format",
+        value_enum,
+        ignore_case = true,
+        default_value_t = BamFormat::Auto
     )]
-    threads: usize,
+    format: BamFormat,
+
+    /// Output FASTQ mate order (auto -> R2R1 for C6 RNA/oligo and CRISPR, R1R2 for C4/ATAC)
+    #[arg(
+        long,
+        help_heading = "Format",
+        value_enum,
+        ignore_case = true,
+        default_value_t = ReadOrder::Auto
+    )]
+    read_order: ReadOrder,
 
     /// Process specific genomic region
     #[arg(
         short = 'r',
         long,
+        help_heading = "Filtering & Output",
         value_name = "REGION",
         help = "Process a zero-based, half-open genomic region (format: chr1:1000-2000)"
     )]
     locus: Option<String>,
 
     /// BX list; requires a BX-sorted BAM and .bam.bxi index
-    #[arg(long)]
+    #[arg(long, help_heading = "Filtering & Output")]
     bx_list: Option<String>,
 
     /// Number of reads per FASTQ file
     #[arg(
         short = 'n',
         long,
+        help_heading = "Filtering & Output",
         value_name = "READS",
         help = "Maximum number of reads per FASTQ file. All reads go to a single file if not specified."
     )]
     reads_per_fastq: Option<usize>,
 
-    /// Working-memory target in MB (default: half the available system memory)
+    /// Disable gzip compression for output FASTQ files
     #[arg(
         long,
-        value_name = "MEMORY",
-        help = "Working-memory target in MB for caches, queues and output buffers; not a hard RSS limit."
+        help_heading = "Filtering & Output",
+        help = "Disable gzip compression for output FASTQ files"
     )]
-    max_memory: Option<usize>,
+    no_compress: bool,
+
+    /// Number of CPU threads to use
+    #[arg(
+        short = 't',
+        long,
+        help_heading = "Performance & Reliability",
+        value_name = "THREADS",
+        default_value_t = num_cpus::get(),
+        help = "Number of CPU threads for parallel processing (default: all available cores)"
+    )]
+    threads: usize,
+
+    /// Fail on unmatched or duplicate mate records instead of skipping them
+    #[arg(
+        long,
+        help_heading = "Performance & Reliability",
+        help = "Error on unmatched/duplicate mate records instead of skipping them"
+    )]
+    strict: bool,
 
     /// Show detailed error traceback
-    #[arg(long)]
+    #[arg(long, hide = true)]
     traceback: bool,
-
-    /// Relaxed mode: skip unpaired reads instead of erroring
-    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value_t = true)]
-    relaxed: bool,
-
-    /// Automatically detect paired-end status from BAM flags
-    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value_t = true)]
-    auto_detect: bool,
-
-    /// Disable gzip compression for output FASTQ files
-    #[arg(long, help = "Disable gzip compression for output FASTQ files")]
-    no_compress: bool,
 }
 
 // ─── Panic handler ────────────────────────────────────────────────────────
@@ -159,21 +179,24 @@ fn validate_format_options(args: &Args) -> Result<(), Error> {
     if args.locus.is_some() && args.bx_list.is_some() {
         return Err(anyhow!("--locus and --bx-list cannot be combined"));
     }
-    if args
-        .oligo_layout
-        .is_some_and(|layout| layout != OligoLayout::Auto)
-        && args.library_type == LibraryType::Cdna
-    {
-        return Err(anyhow!("--oligo-layout requires --library-type oligo"));
-    }
-    if args.library_type == LibraryType::Oligo {
+    if matches!(args.format, BamFormat::C4Oligo | BamFormat::C6Oligo) {
         if args.locus.is_some() {
             return Err(anyhow!(
-                "--locus is unavailable for unmapped c4_oligo BAM files"
+                "--locus is unavailable for unmapped oligo BAM files"
             ));
         }
         if args.bx_list.is_some() {
-            return Err(anyhow!("--bx-list is unavailable for c4_oligo BAM files"));
+            return Err(anyhow!("--bx-list is unavailable for oligo BAM files"));
+        }
+    }
+    if args.format == BamFormat::Crispr {
+        if args.locus.is_some() {
+            return Err(anyhow!(
+                "--locus is unavailable for unmapped CRISPR BAM files"
+            ));
+        }
+        if args.bx_list.is_some() {
+            return Err(anyhow!("--bx-list is unavailable for CRISPR BAM files"));
         }
     }
     Ok(())
@@ -182,21 +205,14 @@ fn validate_format_options(args: &Args) -> Result<(), Error> {
 /// Open once for whole-file conversion. Region filtering uses a separate indexed reader.
 pub fn go(mut args: Args, cache_size: Option<usize>) -> Result<Vec<OutPaths>, Error> {
     validate_format_options(&args)?;
-    if args.threads == 0 || args.max_memory == Some(0) || args.reads_per_fastq == Some(0) {
-        return Err(anyhow!(
-            "--threads, --max-memory and --reads-per-fastq must be positive"
-        ));
+    if args.threads == 0 || args.reads_per_fastq == Some(0) {
+        return Err(anyhow!("--threads and --reads-per-fastq must be positive"));
     }
     let mut reader = bam::Reader::from_path(&args.bam).context("Error opening BAM file")?;
     reader.set_threads((args.threads / 4).max(1))?;
     let detected = detection::prepare(&mut args, &mut reader)?;
     validate_format_options(&args)?;
-    let memory_budget = match args.max_memory {
-        Some(mb) => mb
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| anyhow!("--max-memory is too large"))?,
-        None => (writer::get_memory() / 2).max(1024 * 1024),
-    };
+    let memory_budget = (writer::get_memory() / 2).max(1024 * 1024);
     let cache_size = cache_size.unwrap_or((memory_budget / 4 / 1024).clamp(128, 2_000_000));
     if let Some(ref region) = args.locus {
         drop(reader);
@@ -216,7 +232,7 @@ pub fn go(mut args: Args, cache_size: Option<usize>) -> Result<Vec<OutPaths>, Er
             indexed,
             detection::DetectedInput {
                 records: Vec::new(),
-                paired: detected.paired,
+                ..detected
             },
         )
     } else {
@@ -231,20 +247,13 @@ pub fn inner<R: bam::Read + Send>(
     mut bam: R,
 ) -> Result<Vec<OutPaths>, Error> {
     validate_format_options(&args)?;
-    if args.threads == 0 || args.max_memory == Some(0) || args.reads_per_fastq == Some(0) {
-        return Err(anyhow!(
-            "--threads, --max-memory and --reads-per-fastq must be positive"
-        ));
+    if args.threads == 0 || args.reads_per_fastq == Some(0) {
+        return Err(anyhow!("--threads and --reads-per-fastq must be positive"));
     }
     bam.set_threads((args.threads / 4).max(1))?;
     let detected = detection::prepare(&mut args, &mut bam)?;
     validate_format_options(&args)?;
-    let memory_budget = match args.max_memory {
-        Some(mb) => mb
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| anyhow!("--max-memory is too large"))?,
-        None => (writer::get_memory() / 2).max(1024 * 1024),
-    };
+    let memory_budget = (writer::get_memory() / 2).max(1024 * 1024);
     run_prepared(args, cache_size, memory_budget, bam, detected)
 }
 
@@ -255,33 +264,46 @@ fn run_prepared<R: bam::Read + Send>(
     mut bam: R,
     detected: detection::DetectedInput,
 ) -> Result<Vec<OutPaths>, Error> {
-    let formatter = match args.library_type {
-        LibraryType::Oligo => match args.oligo_layout {
-            Some(OligoLayout::C4) => FormatBamRecords::oligohead(&bam),
-            Some(OligoLayout::C6) => FormatBamRecords::oligo_c6head(&bam),
-            None | Some(OligoLayout::Auto) => {
-                return Err(anyhow!("Oligo layout must be resolved before processing"))
-            }
-        },
-        LibraryType::Cdna => {
+    let swap_r1_r2 = match args.read_order {
+        ReadOrder::R2R1 => true,
+        ReadOrder::R1R2 => false,
+        ReadOrder::Auto => return Err(anyhow!("Read order must be resolved before processing")),
+    };
+    let formatter = match args.format {
+        BamFormat::C4Oligo => FormatBamRecords::oligohead(&bam),
+        BamFormat::C6Oligo => FormatBamRecords::oligo_c6head(&bam),
+        BamFormat::C6Rna => {
+            println!("Selected C6 RNA data");
+            FormatBamRecords::c6_cdna_head(&bam)
+        }
+        BamFormat::C4Rna => {
             println!(
-                "Detected cDNA {} data",
+                "Detected C4 RNA {} data",
                 if detected.paired {
                     "paired-end"
                 } else {
                     "single-end"
                 }
             );
-            if detected.paired {
-                FormatBamRecords::c4head_with_pairing(&bam, true)
-            } else {
-                FormatBamRecords::c4head(&bam)
-            }
+            let mut formatter = FormatBamRecords::c4head_with_pairing(&bam, detected.paired);
+            formatter.reject_c6_cdna = detected.reject_c6_cdna;
+            formatter
         }
-        LibraryType::Auto => {
-            return Err(anyhow!("Library type must be resolved before processing"))
+        BamFormat::Atac => {
+            println!("Selected ATAC paired-end data");
+            FormatBamRecords::atac_head(&bam)
         }
-    };
+        BamFormat::Crispr => {
+            println!("Selected CRISPR data");
+            FormatBamRecords::crispr_head(&bam)
+        }
+        BamFormat::Auto => return Err(anyhow!("BAM format must be resolved before processing")),
+    }
+    .with_swap_r1_r2(swap_r1_r2);
+    println!(
+        "Output read order: {}",
+        if swap_r1_r2 { "R2R1 (swapped)" } else { "R1R2" }
+    );
     std::fs::create_dir_all(&args.outputpath).context("Error creating output directory")?;
     let fq = FastqManager::new(
         Path::new(&args.outputpath),
@@ -298,6 +320,7 @@ fn run_prepared<R: bam::Read + Send>(
         .context("Failed to create formatting thread pool")?;
     pool.install(move || {
         let paired = formatter.is_double_ended();
+        let relaxed = !args.strict;
         if let Some(bx_list) = args.bx_list {
             let index = bx_index::BxIndex::new(&args.bam)?;
             let records = BxListIter::from_path(bx_list, index, bam)?;
@@ -308,7 +331,7 @@ fn run_prepared<R: bam::Read + Send>(
                     fq,
                     cache_size,
                     false,
-                    args.relaxed,
+                    relaxed,
                     args.threads,
                 )
             } else {
@@ -323,7 +346,7 @@ fn run_prepared<R: bam::Read + Send>(
                     fq,
                     cache_size,
                     args.locus.is_some(),
-                    args.relaxed,
+                    relaxed,
                     args.threads,
                 )
             } else {
@@ -406,8 +429,8 @@ mod tests {
     fn oligo_args(bam_path: &std::path::Path, out_dir: &std::path::Path) -> crate::Args {
         crate::Args::try_parse_from([
             "bam2fastq",
-            "--library-type",
-            "oligo",
+            "--format",
+            "c4-oligo",
             "-t",
             "2",
             "--no-compress",
@@ -519,23 +542,11 @@ mod tests {
     }
 
     #[test]
-    fn test_library_type_default_and_oligo_filter_validation() {
+    fn test_format_default_and_oligo_filter_validation() {
         let args = crate::Args::try_parse_from(["bam2fastq", "input.bam", "out"]).unwrap();
-        assert_eq!(args.library_type, crate::LibraryType::Auto);
-        let args = crate::Args::try_parse_from([
-            "bam2fastq",
-            "--library-type",
-            "cDNA",
-            "--oligo-layout",
-            "c6",
-            "missing.bam",
-            "out",
-        ])
-        .unwrap();
-        assert!(super::go(args, Some(2))
-            .unwrap_err()
-            .to_string()
-            .contains("--library-type oligo"));
+        assert_eq!(args.format, crate::BamFormat::Auto);
+        assert_eq!(args.read_order, crate::ReadOrder::Auto);
+        assert!(!args.strict);
         for option in ["--locus", "--bx-list"] {
             let mut args = oligo_args(
                 std::path::Path::new("missing.bam"),
@@ -593,14 +604,26 @@ mod tests {
                 let bam_path = tempdir.path().join("c6.bam");
                 write_oligo_bam(&bam_path, &[c6_oligo_record(reverse)]);
                 let mut args = oligo_args(&bam_path, &tempdir.path().join("out"));
-                args.oligo_layout = Some(crate::OligoLayout::C6);
+                args.format = crate::BamFormat::C6Oligo;
                 args.no_compress = !compressed;
                 let paths = super::go(args, Some(2)).unwrap();
                 assert_eq!(paths.len(), 1);
-                assert_eq!(read_fastq(&paths[0].0), "@c6/1\nACGTACGTACTTGGTTGGTTCCCCCCCCCCGGCCAATTGG\n+\n!!!!!!!!!!++++++++++5555555555JJJJJJJJJJ\n");
                 let seq = "TTAACCGGTTAACCGGACGTACGTACGGGTTT";
+                // Default read order for C6 oligo is R2R1 (_1 = R2, _2 = CR+UR).
                 assert_eq!(
-                    read_fastq(&paths[0].1),
+                    read_fastq(&paths[0].0),
+                    format!("@c6/1\n{seq}\n+\n{}\n", "I".repeat(seq.len()))
+                );
+                assert_eq!(read_fastq(&paths[0].1), "@c6/2\nACGTACGTACTTGGTTGGTTCCCCCCCCCCGGCCAATTGG\n+\n!!!!!!!!!!++++++++++5555555555JJJJJJJJJJ\n");
+
+                let mut args_r1r2 = oligo_args(&bam_path, &tempdir.path().join("out_r1r2"));
+                args_r1r2.format = crate::BamFormat::C6Oligo;
+                args_r1r2.read_order = crate::ReadOrder::R1R2;
+                args_r1r2.no_compress = !compressed;
+                let paths_r1r2 = super::go(args_r1r2, Some(2)).unwrap();
+                assert_eq!(read_fastq(&paths_r1r2[0].0), "@c6/1\nACGTACGTACTTGGTTGGTTCCCCCCCCCCGGCCAATTGG\n+\n!!!!!!!!!!++++++++++5555555555JJJJJJJJJJ\n");
+                assert_eq!(
+                    read_fastq(&paths_r1r2[0].1),
                     format!("@c6/2\n{seq}\n+\n{}\n", "I".repeat(seq.len()))
                 );
             }
@@ -630,7 +653,7 @@ mod tests {
             }
             write_oligo_bam(&bam_path, &[record]);
             let mut args = oligo_args(&bam_path, &tempdir.path().join("out"));
-            args.oligo_layout = Some(crate::OligoLayout::C6);
+            args.format = crate::BamFormat::C6Oligo;
             let error = super::go(args, Some(2)).unwrap_err().to_string();
             assert!(error.contains(expected), "{tag:?}: {error}");
         }
@@ -649,7 +672,7 @@ mod tests {
                 .unwrap();
             write_oligo_bam(&bam_path, &[record]);
             let mut args = oligo_args(&bam_path, &tempdir.path().join("out"));
-            args.oligo_layout = Some(crate::OligoLayout::C6);
+            args.format = crate::BamFormat::C6Oligo;
             assert!(super::go(args, Some(2))
                 .unwrap_err()
                 .to_string()
@@ -668,11 +691,11 @@ mod tests {
             }
             write_oligo_bam(&bam_path, &[record]);
             let mut args = oligo_args(&bam_path, &tempdir.path().join("out"));
-            args.oligo_layout = Some(crate::OligoLayout::C4);
+            args.format = crate::BamFormat::C4Oligo;
             assert!(super::go(args, Some(2))
                 .unwrap_err()
                 .to_string()
-                .contains("--oligo-layout c6"));
+                .contains("--format c6-oligo"));
         }
     }
 
@@ -696,24 +719,25 @@ mod tests {
                     write_records_bam(&bam_path, &Header::new(), &[record]);
                 }
                 let mut args = oligo_args(&bam_path, &tempdir.path().join("out"));
-                args.library_type = crate::LibraryType::Auto;
+                args.format = crate::BamFormat::Auto;
                 crate::detection::resolve_format(&mut args).unwrap();
-                assert_eq!(args.library_type, crate::LibraryType::Oligo);
                 assert_eq!(
-                    args.oligo_layout,
-                    Some(if double {
-                        crate::OligoLayout::C6
+                    args.format,
+                    if double {
+                        crate::BamFormat::C6Oligo
                     } else {
-                        crate::OligoLayout::C4
-                    })
+                        crate::BamFormat::C4Oligo
+                    }
                 );
                 let paths = super::go(args, Some(2)).unwrap();
-                let expected = if double {
-                    "@c6/1\nACGTACGTACTTGGTTGGTTCCCCCCCCCCGGCCAATTGG\n+\n!!!!!!!!!!++++++++++5555555555JJJJJJJJJJ\n"
+                if double {
+                    assert_eq!(
+                        read_fastq(&paths[0].1),
+                        "@c6/2\nACGTACGTACTTGGTTGGTTCCCCCCCCCCGGCCAATTGG\n+\n!!!!!!!!!!++++++++++5555555555JJJJJJJJJJ\n"
+                    );
                 } else {
-                    "@first/1\nAGTN\n+\nI!+5\n"
-                };
-                assert_eq!(read_fastq(&paths[0].0), expected);
+                    assert_eq!(read_fastq(&paths[0].0), "@first/1\nAGTN\n+\nI!+5\n");
+                }
             }
         }
     }
@@ -739,12 +763,25 @@ mod tests {
             ])
             .unwrap();
             let paths = super::go(args, Some(2)).unwrap();
-            let expected = match case {
-                "single" => "@read1/1\nAGAGTCGA\n+\n++++++++\n",
-                "paired" => "@read1/1\nAGAGTCGAACGT\n+\n++++++++LLLL\n",
-                _ => "@c6/1\nACGTACGTACTTGGTTGGTTCCCCCCCCCCGGCCAATTGG\n+\n!!!!!!!!!!++++++++++5555555555JJJJJJJJJJ\n",
-            };
-            assert_eq!(read_fastq(&paths[0].0), expected);
+            match case {
+                "single" => {
+                    assert_eq!(read_fastq(&paths[0].0), "@read1/1\nAGAGTCGA\n+\n++++++++\n")
+                }
+                "paired" => assert_eq!(
+                    read_fastq(&paths[0].0),
+                    "@read1/1\nAGAGTCGAACGT\n+\n++++++++LLLL\n"
+                ),
+                _ => {
+                    assert_eq!(
+                        read_fastq(&paths[0].0),
+                        "@c6/1\nTTAACCGGTTAACCGGACGTACGTACGGGTTT\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n"
+                    );
+                    assert_eq!(
+                        read_fastq(&paths[0].1),
+                        "@c6/2\nACGTACGTACTTGGTTGGTTCCCCCCCCCCGGCCAATTGG\n+\n!!!!!!!!!!++++++++++5555555555JJJJJJJJJJ\n"
+                    );
+                }
+            }
         }
     }
 
@@ -766,7 +803,7 @@ mod tests {
             };
             write_oligo_bam(&bam_path, &records);
             let mut args = oligo_args(&bam_path, &out_dir);
-            args.library_type = crate::LibraryType::Auto;
+            args.format = crate::BamFormat::Auto;
             let error = super::go(args, Some(2)).unwrap_err().to_string();
             assert!(
                 error.contains(if mixed {
@@ -786,9 +823,9 @@ mod tests {
         let bam_path = tempdir.path().join("sample.bam");
         write_oligo_bam(&bam_path, &[oligo_record(b"single")]);
         let mut args = oligo_args(&bam_path, &tempdir.path().join("out"));
-        args.library_type = crate::LibraryType::Cdna;
+        args.format = crate::BamFormat::C4Rna;
         crate::detection::resolve_format(&mut args).unwrap();
-        assert_eq!(args.library_type, crate::LibraryType::Cdna);
+        assert_eq!(args.format, crate::BamFormat::C4Rna);
         let paths = super::go(args, Some(2)).unwrap();
         assert_eq!(read_fastq(&paths[0].0), "@single/1\nAGTNCC\n+\nI!+5II\n");
 
@@ -799,7 +836,7 @@ mod tests {
         assert!(super::go(args, Some(2))
             .unwrap_err()
             .to_string()
-            .contains("--oligo-layout c6"));
+            .contains("--format c6-oligo"));
     }
 
     fn create_test_bam(path: &std::path::Path, is_paired: bool) {
@@ -855,8 +892,7 @@ mod tests {
         for threads in [1, 3] {
             let out = tempdir.path().join(format!("a/b/threads{threads}"));
             let mut args = oligo_args(&bam_path, &out);
-            args.library_type = crate::LibraryType::Cdna;
-            args.oligo_layout = None;
+            args.format = crate::BamFormat::C4Rna;
             args.threads = threads;
             let reader = bam::Reader::from_path(&bam_path).unwrap();
             let paths = super::inner(args, 2, reader).unwrap();
@@ -879,10 +915,8 @@ mod tests {
         write_records_bam(&bam_path, &Header::new(), &records);
         for compressed in [false, true] {
             let mut args = oligo_args(&bam_path, &tempdir.path().join(format!("out{compressed}")));
-            args.library_type = crate::LibraryType::Cdna;
-            args.oligo_layout = None;
+            args.format = crate::BamFormat::C4Rna;
             args.no_compress = !compressed;
-            args.max_memory = Some(1);
             let paths = super::go(args, Some(2)).unwrap();
             let r1 = read_fastq(&paths[0].0);
             let r2 = read_fastq(&paths[0].1);
@@ -896,16 +930,76 @@ mod tests {
         }
         write_records_bam(&bam_path, &Header::new(), &records[..1]);
         let mut args = oligo_args(&bam_path, &tempdir.path().join("strict"));
-        args.library_type = crate::LibraryType::Cdna;
-        args.oligo_layout = None;
-        args.relaxed = false;
+        args.format = crate::BamFormat::C4Rna;
+        args.strict = true;
         assert!(super::go(args.clone(), Some(2))
             .unwrap_err()
             .to_string()
             .contains("exactly one R1 and R2"));
-        args.relaxed = true;
+        args.strict = false;
         args.outputpath = tempdir.path().join("relaxed").to_str().unwrap().into();
         assert!(super::go(args, Some(2)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_swapped_pairs_use_original_r1_read_group_after_spilling() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let bam_path = tempdir.path().join("paired.bam");
+        let mut header = Header::new();
+        for id in ["sample:1", "sample:2"] {
+            let mut group = bam::header::HeaderRecord::new(b"RG");
+            group.push_tag(b"ID", id);
+            header.push_record(&group);
+        }
+        let mut records = Vec::new();
+        for second in [false, true] {
+            for i in 0..8 {
+                let mut record = oligo_record(format!("read{i}").as_bytes());
+                record.set_flags(4 | 1 | if second { 128 } else { 64 });
+                if !second {
+                    record
+                        .push_aux(b"RG", bam::record::Aux::String("sample:1"))
+                        .unwrap();
+                } else if i % 2 == 0 {
+                    record
+                        .push_aux(b"RG", bam::record::Aux::String("sample:2"))
+                        .unwrap();
+                }
+                records.push(record);
+            }
+        }
+        write_records_bam(&bam_path, &header, &records);
+        for cache_size in [128, 2] {
+            let out = tempdir.path().join(format!("out{cache_size}"));
+            let mut args = oligo_args(&bam_path, &out);
+            args.format = crate::BamFormat::C4Rna;
+            args.read_order = crate::ReadOrder::R2R1;
+            let paths = super::go(args, Some(cache_size)).unwrap();
+            assert_eq!(paths.len(), 1);
+            assert!(paths[0]
+                .0
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("_L01_"));
+            for (path, suffix, sequence) in [
+                (&paths[0].0, "/1", "AACG"),
+                (&paths[0].1, "/2", "AGTNCCAACG"),
+            ] {
+                let fastq = read_fastq(path);
+                let headers: std::collections::HashSet<_> = fastq.lines().step_by(4).collect();
+                for i in 0..8 {
+                    assert!(headers.contains(format!("@read{i}{suffix}").as_str()));
+                }
+                assert_eq!(fastq.lines().count(), 8 * 4);
+                assert!(fastq
+                    .lines()
+                    .skip(1)
+                    .step_by(4)
+                    .all(|line| line == sequence));
+            }
+        }
     }
 
     #[test]
@@ -977,15 +1071,14 @@ mod tests {
         records.push(c6_oligo_record(false));
         write_records_bam(&bam_path, &Header::new(), &records);
         let mut args = oligo_args(&bam_path, &tempdir.path().join("auto"));
-        args.library_type = crate::LibraryType::Auto;
+        args.format = crate::BamFormat::Auto;
         let paths = super::go(args, Some(2)).unwrap();
-        assert_eq!(read_fastq(&paths[0].0).lines().nth(1).unwrap().len(), 40);
+        assert_eq!(read_fastq(&paths[0].1).lines().nth(1).unwrap().len(), 40);
         let mut bad = oligo_record(b"bad");
         bad.remove_aux(b"CR").unwrap();
         write_records_bam(&bam_path, &Header::new(), &[bad]);
         let mut args = oligo_args(&bam_path, &tempdir.path().join("bad"));
-        args.library_type = crate::LibraryType::Cdna;
-        args.oligo_layout = None;
+        args.format = crate::BamFormat::C4Rna;
         assert!(super::go(args, Some(2)).is_err());
     }
 
@@ -1009,23 +1102,16 @@ mod tests {
     fn test_visible_boolean_options_and_invalid_resource_arguments() {
         let args = crate::Args::try_parse_from([
             "bam2fastq",
-            "--relaxed=false",
-            "--auto-detect=false",
+            "--strict",
+            "--no-compress",
             "--traceback",
             "input.bam",
             "out",
         ])
         .unwrap();
-        assert!(!args.relaxed && !args.auto_detect && args.traceback);
-        let bare = crate::Args::try_parse_from([
-            "bam2fastq",
-            "--relaxed",
-            "--auto-detect",
-            "input.bam",
-            "out",
-        ])
-        .unwrap();
-        assert!(bare.relaxed && bare.auto_detect);
+        assert!(args.strict && args.no_compress && args.traceback);
+        let defaults = crate::Args::try_parse_from(["bam2fastq", "input.bam", "out"]).unwrap();
+        assert!(!defaults.strict && !defaults.no_compress && !defaults.traceback);
         let conflicting = crate::Args::try_parse_from([
             "bam2fastq",
             "--locus",
@@ -1040,7 +1126,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("cannot be combined"));
-        for option in ["--threads", "--max-memory", "--reads-per-fastq"] {
+        for option in ["--threads", "--reads-per-fastq"] {
             let args = crate::Args::try_parse_from(["bam2fastq", option, "0", "input.bam", "out"])
                 .unwrap();
             assert!(super::go(args, None)
@@ -1061,8 +1147,8 @@ mod tests {
 
         let out_dir = tempdir.path().join("outs");
         let args = crate::Args {
-            library_type: crate::LibraryType::Cdna,
-            oligo_layout: None,
+            format: crate::BamFormat::C4Rna,
+            read_order: crate::ReadOrder::Auto,
             threads: 2,
             bam: bam_path.to_str().unwrap().to_string(),
             outputpath: out_dir.to_str().unwrap().to_string(),
@@ -1070,9 +1156,7 @@ mod tests {
             locus: None,
             bx_list: None,
             traceback: true,
-            relaxed: true,
-            max_memory: None,
-            auto_detect: true,
+            strict: false,
             no_compress: true,
         };
 
@@ -1104,8 +1188,8 @@ mod tests {
 
         let out_dir = tempdir.path().join("outs");
         let args = crate::Args {
-            library_type: crate::LibraryType::Cdna,
-            oligo_layout: None,
+            format: crate::BamFormat::C4Rna,
+            read_order: crate::ReadOrder::Auto,
             threads: 2,
             bam: bam_path.to_str().unwrap().to_string(),
             outputpath: out_dir.to_str().unwrap().to_string(),
@@ -1113,9 +1197,7 @@ mod tests {
             locus: None,
             bx_list: None,
             traceback: true,
-            relaxed: true,
-            max_memory: None,
-            auto_detect: true,
+            strict: false,
             no_compress: true,
         };
 
@@ -1133,5 +1215,376 @@ mod tests {
             "@read1/1\nAGAGTCGAACGT\n+\n++++++++LLLL\n"
         );
         assert_eq!(read_fastq(&out_path_sets[0].1), "@read1/2\nTGCA\n+\nLLLL\n");
+    }
+
+    fn c6_cdna_record(name: &[u8], reverse: bool) -> bam::Record {
+        let mut record = bam::Record::new();
+        let seq = b"GATTACAGATTACA";
+        let mut stored_seq = seq.to_vec();
+        if reverse {
+            stored_seq = stored_seq
+                .into_iter()
+                .rev()
+                .map(crate::formatter::complement)
+                .collect();
+        }
+        record.set(name, None, &stored_seq, &vec![35; seq.len()]);
+        record.set_flags(if reverse { 4 | 16 } else { 4 });
+        // CR = 30bp cell barcode + 10bp probe barcode; UR = 10bp UMI.
+        for (tag, value) in [
+            (b"CR", "AAAAAAAAAACCCCCCCCCCGGGGGGGGGGTTTTTTTTTT"),
+            (b"CY", "!!!!!!!!!!++++++++++5555555555IIIIIIIIII"),
+            (b"UR", "ACGTACGTAC"),
+            (b"UY", "JJJJJJJJJJ"),
+            (b"CB", "CELL1_BC01"),
+        ] {
+            record
+                .push_aux(tag, bam::record::Aux::String(value))
+                .unwrap();
+        }
+        record
+    }
+
+    #[test]
+    fn test_c6_cdna_auto_detect_layout_and_read_order() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let bam_path = tempdir.path().join("c6_rna.bam");
+        write_records_bam(
+            &bam_path,
+            &Header::new(),
+            &[c6_cdna_record(b"r1", false), c6_cdna_record(b"r2", true)],
+        );
+
+        // Default auto: C6 cDNA + R2R1 (_1 = cDNA R2, _2 = CR[0..30]+UR+CR[30..40]).
+        let mut args = crate::Args::try_parse_from([
+            "bam2fastq",
+            "-t",
+            "2",
+            "--no-compress",
+            bam_path.to_str().unwrap(),
+            tempdir.path().join("out_auto").to_str().unwrap(),
+        ])
+        .unwrap();
+        crate::detection::resolve_format(&mut args).unwrap();
+        assert_eq!(args.format, crate::BamFormat::C6Rna);
+        assert_eq!(args.read_order, crate::ReadOrder::R2R1);
+
+        let paths = super::go(args, Some(2)).unwrap();
+        let expected_r1_seq = "AAAAAAAAAACCCCCCCCCCGGGGGGGGGGACGTACGTACTTTTTTTTTT";
+        let expected_r1_qual = "!!!!!!!!!!++++++++++5555555555JJJJJJJJJJIIIIIIIIII";
+        assert_eq!(
+            read_fastq(&paths[0].0),
+            "@r1/1\nGATTACAGATTACA\n+\nDDDDDDDDDDDDDD\n@r2/1\nGATTACAGATTACA\n+\nDDDDDDDDDDDDDD\n"
+        );
+        assert_eq!(
+            read_fastq(&paths[0].1),
+            format!(
+                "@r1/2\n{expected_r1_seq}\n+\n{expected_r1_qual}\n@r2/2\n{expected_r1_seq}\n+\n{expected_r1_qual}\n"
+            )
+        );
+
+        // Explicit --read-order R1R2 swaps _1 and _2.
+        let args_r1r2 = crate::Args::try_parse_from([
+            "bam2fastq",
+            "-t",
+            "2",
+            "--no-compress",
+            "--read-order",
+            "R1R2",
+            bam_path.to_str().unwrap(),
+            tempdir.path().join("out_r1r2").to_str().unwrap(),
+        ])
+        .unwrap();
+        let paths_r1r2 = super::go(args_r1r2, Some(2)).unwrap();
+        assert_eq!(
+            read_fastq(&paths_r1r2[0].0),
+            format!(
+                "@r1/1\n{expected_r1_seq}\n+\n{expected_r1_qual}\n@r2/1\n{expected_r1_seq}\n+\n{expected_r1_qual}\n"
+            )
+        );
+        assert_eq!(
+            read_fastq(&paths_r1r2[0].1),
+            "@r1/2\nGATTACAGATTACA\n+\nDDDDDDDDDDDDDD\n@r2/2\nGATTACAGATTACA\n+\nDDDDDDDDDDDDDD\n"
+        );
+
+        // Mixed C4/C6 cDNA sample is rejected before creating output.
+        let mixed_bam = tempdir.path().join("mixed.bam");
+        let mut c4_rec = bam::Record::new();
+        c4_rec.set(b"c4", None, b"ACGT", b"++++");
+        c4_rec.set_flags(4);
+        c4_rec
+            .push_aux(b"CR", bam::record::Aux::String("ACGTACGTACGTACGTACGT"))
+            .unwrap();
+        c4_rec
+            .push_aux(b"CY", bam::record::Aux::String("IIIIIIIIIIIIIIIIIIII"))
+            .unwrap();
+        c4_rec
+            .push_aux(b"UR", bam::record::Aux::String("ACGTACGTAC"))
+            .unwrap();
+        c4_rec
+            .push_aux(b"UY", bam::record::Aux::String("IIIIIIIIII"))
+            .unwrap();
+        write_records_bam(
+            &mixed_bam,
+            &Header::new(),
+            &[c4_rec.clone(), c6_cdna_record(b"c6", false)],
+        );
+        let mixed_out = tempdir.path().join("mixed_out");
+        let args_mixed = crate::Args::try_parse_from([
+            "bam2fastq",
+            bam_path_str(&mixed_bam),
+            mixed_out.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(super::go(args_mixed, Some(2))
+            .unwrap_err()
+            .to_string()
+            .contains("Mixed C4 and C6"));
+        assert!(!mixed_out.exists());
+
+        let mut records = vec![c4_rec; crate::detection::SAMPLE_RECORDS];
+        records.push(c6_cdna_record(b"late_c6", false));
+        write_records_bam(&mixed_bam, &Header::new(), &records);
+        let mut args_mixed = crate::Args::try_parse_from([
+            "bam2fastq",
+            "-t",
+            "2",
+            "--no-compress",
+            bam_path_str(&mixed_bam),
+            mixed_out.to_str().unwrap(),
+        ])
+        .unwrap();
+        let error = super::go(args_mixed.clone(), Some(2))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Mixed C4 and C6") && error.contains("late_c6"));
+
+        args_mixed.format = crate::BamFormat::C4Rna;
+        args_mixed.outputpath = tempdir
+            .path()
+            .join("mixed_explicit")
+            .to_str()
+            .unwrap()
+            .into();
+        assert!(super::go(args_mixed, Some(2)).is_ok());
+    }
+
+    fn bam_path_str(p: &std::path::Path) -> &str {
+        p.to_str().unwrap()
+    }
+
+    fn crispr_normal_record(name: &[u8]) -> bam::Record {
+        let mut rec = bam::Record::new();
+        rec.set(name, None, b"GTTTTAGAGCTAGAAATAGC", &[40; 20]);
+        rec.set_flags(4);
+        for (tag, val) in [
+            (b"CR", "AAAAAAAAAACCCCCCCCCCGGGGGGGGGGTTTTTTTTTT"),
+            (b"CY", "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII"),
+            (b"UR", "ACGTACGTAC"),
+            (b"UY", "JJJJJJJJJJ"),
+            (
+                b"1R",
+                "AAAAAAAAAANNNCCCCCCCCCCNNNGGGGGGGGGGNNNNNNACGTACGTAC",
+            ),
+            (
+                b"1Y",
+                "IIIIIIIIII!!!++++++++++!!!5555555555!!!!!!JJJJJJJJJJ",
+            ),
+        ] {
+            rec.push_aux(tag, bam::record::Aux::String(val)).unwrap();
+        }
+        rec
+    }
+
+    fn crispr_qcfail_record(name: &[u8]) -> bam::Record {
+        let mut rec = bam::Record::new();
+        rec.set(name, None, b"CCCCCCCCCCCCCCCCCCCC", &[30; 20]);
+        rec.set_flags(4 | 0x200); // UNMAPPED | QCFAIL
+        for (tag, val) in [(b"1R", "TTTTGGGGAAAACCCC"), (b"1Y", "################")] {
+            rec.push_aux(tag, bam::record::Aux::String(val)).unwrap();
+        }
+        rec
+    }
+
+    #[test]
+    fn test_crispr_bam_lossless_and_auto_detect() {
+        for with_pg in [false, true] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let bam_path = tempdir.path().join("crispr.bam");
+            let mut header = Header::new();
+            if with_pg {
+                let mut pg = bam::header::HeaderRecord::new(b"PG");
+                pg.push_tag(b"ID", "c4_crispr").push_tag(b"PN", "c4_crispr");
+                header.push_record(&pg);
+            }
+            write_records_bam(
+                &bam_path,
+                &header,
+                &[crispr_normal_record(b"ok"), crispr_qcfail_record(b"skip")],
+            );
+
+            let mut args = crate::Args::try_parse_from([
+                "bam2fastq",
+                "-t",
+                "2",
+                "--no-compress",
+                bam_path_str(&bam_path),
+                tempdir.path().join("out").to_str().unwrap(),
+            ])
+            .unwrap();
+            crate::detection::resolve_format(&mut args).unwrap();
+            assert_eq!(args.format, crate::BamFormat::Crispr);
+            assert_eq!(args.read_order, crate::ReadOrder::R2R1);
+
+            let paths = super::go(args, Some(2)).unwrap();
+            assert_eq!(
+                read_fastq(&paths[0].0),
+                "@ok/1\nGTTTTAGAGCTAGAAATAGC\n+\nIIIIIIIIIIIIIIIIIIII\n@skip/1\nCCCCCCCCCCCCCCCCCCCC\n+\n????????????????????\n"
+            );
+            assert_eq!(
+                read_fastq(&paths[0].1),
+                "@ok/2\nAAAAAAAAAANNNCCCCCCCCCCNNNGGGGGGGGGGNNNNNNACGTACGTAC\n+\nIIIIIIIIII!!!++++++++++!!!5555555555!!!!!!JJJJJJJJJJ\n@skip/2\nTTTTGGGGAAAACCCC\n+\n################\n"
+            );
+
+            // Explicit R1R2 reverses them back to logical order.
+            let args_r1r2 = crate::Args::try_parse_from([
+                "bam2fastq",
+                "--no-compress",
+                "--read-order",
+                "R1R2",
+                bam_path_str(&bam_path),
+                tempdir.path().join("out_r1r2").to_str().unwrap(),
+            ])
+            .unwrap();
+            let paths_r1r2 = super::go(args_r1r2, Some(2)).unwrap();
+            assert!(read_fastq(&paths_r1r2[0].0)
+                .starts_with("@ok/1\nAAAAAAAAAANNNCCCCCCCCCCNNNGGGGGGGGGGNNNNNNACGTACGTAC\n"));
+            assert!(read_fastq(&paths_r1r2[0].1).starts_with("@ok/2\nGTTTTAGAGCTAGAAATAGC\n"));
+        }
+    }
+
+    #[test]
+    fn test_atac_bam_paired_end_conversion_and_validation() {
+        for with_header in [false, true] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let bam_path = tempdir.path().join("atac.bam");
+            let mut header = Header::new();
+            let mut sq = bam::header::HeaderRecord::new(b"SQ");
+            sq.push_tag(b"SN", "chr1").push_tag(b"LN", 10000u32);
+            header.push_record(&sq);
+            if with_header {
+                let mut pg = bam::header::HeaderRecord::new(b"PG");
+                pg.push_tag(b"ID", "scATAC").push_tag(b"PN", "dnbc4tools");
+                header.push_record(&pg);
+                let mut rg = bam::header::HeaderRecord::new(b"RG");
+                rg.push_tag(b"ID", "DNBelabC4").push_tag(b"LB", "scATAC");
+                header.push_record(&rg);
+            }
+
+            // Pair 1: mapped (R1 forward, R2 reverse), plus Pair 2: unmapped pair.
+            let mut p1_r1 = bam::Record::new();
+            p1_r1.set(
+                b"pair1",
+                None,
+                b"ACGTACGT",
+                &[30, 31, 32, 33, 34, 35, 36, 37],
+            );
+            p1_r1.set_flags(1 | 2 | 64);
+            p1_r1.set_tid(0);
+            p1_r1.set_pos(100);
+            p1_r1
+                .push_aux(b"CR", bam::record::Aux::String("AAAACCCCGGGGTTTT"))
+                .unwrap();
+            p1_r1
+                .push_aux(b"CY", bam::record::Aux::String("!!!!!!!!!!!!!!!!"))
+                .unwrap();
+            p1_r1
+                .push_aux(b"CB", bam::record::Aux::String("CELL_DB1"))
+                .unwrap();
+
+            let mut p1_r2 = bam::Record::new();
+            // Reverse complement of TTTTAAAA is TTTTAAAA; use asymmetric AACCGGTT (rc = AACCGGTT) -> use AAAAACGT (rc = ACGTTTTT)
+            p1_r2.set(
+                b"pair1",
+                None,
+                b"ACGTTTTT",
+                &[10, 11, 12, 13, 14, 15, 16, 17],
+            );
+            p1_r2.set_flags(1 | 2 | 16 | 128);
+            p1_r2.set_tid(0);
+            p1_r2.set_pos(200);
+            p1_r2
+                .push_aux(b"CR", bam::record::Aux::String("AAAACCCCGGGGTTTT"))
+                .unwrap();
+            p1_r2
+                .push_aux(b"CY", bam::record::Aux::String("!!!!!!!!!!!!!!!!"))
+                .unwrap();
+
+            write_records_bam(&bam_path, &header, &[p1_r1, p1_r2]);
+
+            let mut args = crate::Args::try_parse_from([
+                "bam2fastq",
+                "-t",
+                "2",
+                "--no-compress",
+                bam_path_str(&bam_path),
+                tempdir.path().join("out").to_str().unwrap(),
+            ])
+            .unwrap();
+            crate::detection::resolve_format(&mut args).unwrap();
+            assert_eq!(args.format, crate::BamFormat::Atac);
+            assert_eq!(args.read_order, crate::ReadOrder::R1R2);
+
+            let paths = super::go(args, Some(2)).unwrap();
+            assert_eq!(
+                read_fastq(&paths[0].0),
+                "@pair1/1\nAAAACCCCGGGGTTTTACGTACGT\n+\n!!!!!!!!!!!!!!!!?@ABCDEF\n"
+            );
+            assert_eq!(read_fastq(&paths[0].1), "@pair1/2\nAAAAACGT\n+\n210/.-,+\n");
+        }
+
+        // Reject missing CY on ATAC R1.
+        let tempdir = tempfile::tempdir().unwrap();
+        let bad_bam = tempdir.path().join("bad_atac.bam");
+        let mut r1 = bam::Record::new();
+        r1.set(b"bad", None, b"ACGT", &[30; 4]);
+        r1.set_flags(1 | 64);
+        r1.push_aux(b"CR", bam::record::Aux::String("AAAA"))
+            .unwrap();
+        let mut r2 = bam::Record::new();
+        r2.set(b"bad", None, b"TGCA", &[30; 4]);
+        r2.set_flags(1 | 128);
+        write_records_bam(&bad_bam, &Header::new(), &[r1, r2]);
+        let args = crate::Args::try_parse_from([
+            "bam2fastq",
+            "--format",
+            "atac",
+            "--no-compress",
+            bam_path_str(&bad_bam),
+            tempdir.path().join("bad_out").to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(super::go(args, Some(2))
+            .unwrap_err()
+            .to_string()
+            .contains("CY"));
+    }
+
+    #[test]
+    fn test_option_validation_for_new_modes() {
+        for option in ["--locus", "--bx-list"] {
+            let mut argv = vec!["bam2fastq", "--format", "crispr"];
+            if option == "--locus" {
+                argv.extend(["--locus", "chr1:0-10"]);
+            } else {
+                argv.extend(["--bx-list", "barcodes.txt"]);
+            }
+            argv.extend(["missing.bam", "out"]);
+            let args = crate::Args::try_parse_from(argv).unwrap();
+            assert!(super::go(args, None)
+                .unwrap_err()
+                .to_string()
+                .contains(option));
+        }
     }
 }

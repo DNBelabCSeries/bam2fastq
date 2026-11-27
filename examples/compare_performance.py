@@ -54,7 +54,7 @@ def main():
                 log = work / f"{mode}-{label}-{repetition}.log"
                 start = time.monotonic()
                 with log.open("w") as stream:
-                    run = subprocess.run(["/usr/bin/time", "-l", binary, "-t", "8", "--max-memory", "128", str(bam), str(output)], stdout=stream, stderr=stream, timeout=60)
+                    run = subprocess.run(["/usr/bin/time", "-l", binary, "-t", "8", str(bam), str(output)], stdout=stream, stderr=stream, timeout=60)
                 elapsed = time.monotonic() - start
                 content = log.read_text()
                 rss = int(re.search(r"(\d+)\s+maximum resident set size", content)[1]) / 2**20

@@ -298,7 +298,12 @@ where
                 } else {
                     (second, first)
                 };
-                batch.push((r1.read_group, r1.rec, r2.rec, r1.i1, r1.i2));
+                let (out_r1, out_r2) = if formatter.swap_r1_r2 {
+                    (r2.rec, r1.rec)
+                } else {
+                    (r1.rec, r2.rec)
+                };
+                batch.push((r1.read_group, out_r1, out_r2, r1.i1, r1.i2));
                 cached_pairs += 1;
                 if batch.len() == BATCH_SIZE {
                     tx.send(std::mem::replace(

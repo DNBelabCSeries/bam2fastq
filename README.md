@@ -1,6 +1,6 @@
 # bam2fastq
 
-A BAM to FASTQ converter for **C4 cDNA and C4/C6 oligo data** (DNBelab C4 / DNBC4tools). It converts coordinate-sorted or name-sorted cDNA BAMs and supported `c4_oligo` BAMs into compressed or uncompressed FASTQ outputs.
+A BAM to FASTQ converter for **C4/C6 RNA (`cDNA` & `oligo`), ATAC, and CRISPR** BAM files (DNBelab C4/C6 / DNBC4tools). It converts coordinate-sorted or name-sorted BAMs into compressed or uncompressed FASTQ outputs.
 
 ---
 
@@ -51,17 +51,14 @@ bam2fastq [OPTIONS] <BAM> <OUTPUT>
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--threads` | `-t` | `auto` | Number of CPU threads for parallel processing (default: all available cores) |
-| `--locus` | `-r` | — | Process a zero-based, half-open region, e.g. `chr1:1000-2000` |
+| `--format` | — | `auto` | BAM format preset: `auto`, `c4-rna`, `c6-rna`, `c4-oligo`, `c6-oligo`, `atac`, or `crispr` |
+| `--read-order` | — | `auto` | Output mate order: `auto` (`R2R1` for `c6-rna`/`c6-oligo`/`crispr`, `R1R2` for `c4-rna`/`c4-oligo`/`atac`), `R1R2`, or `R2R1` |
+| `--locus` | `-r` | — | Process a zero-based, half-open genomic region, e.g. `chr1:1000-2000` |
+| `--bx-list` | — | — | Filter cDNA/ATAC by a barcode list; requires BX-sorted BAM and a `.bam.bxi` index produced by bxindex; cannot be combined with `--locus` |
 | `--reads-per-fastq` | `-n` | — | Maximum reads per output FASTQ file |
-| `--max-memory` | — | auto | Working-memory target in MiB; defaults to half available system memory, not a hard RSS limit |
 | `--no-compress` | — | off | Disable gzip compression (outputs `.fastq` instead of `.fastq.gz`) |
-| `--library-type` | — | `auto` | Detect from BAM metadata/tags; override with `cDNA` or `oligo` |
-| `--oligo-layout` | — | `auto` | Detect oligo layout; override with `c4` or `c6` |
-| `--relaxed` | — | `true` | Skip unmatched/duplicate mate records with summary counts; use `--relaxed=false` to require complete pairs |
-| `--auto-detect` | — | `true` | Detect cDNA paired-end status from sampled flags; `--auto-detect=false` selects single-ended cDNA conversion |
-| `--bx-list` | — | — | Filter cDNA by a barcode list; requires BX-sorted BAM and a `.bam.bxi` index produced by bxindex; cannot be combined with `--locus` |
-| `--traceback` | — | `false` | Show detailed error context and traceback |
+| `--threads` | `-t` | `auto` | Number of CPU threads for parallel processing (default: all available cores) |
+| `--strict` | — | off | Error on unmatched/duplicate mate records instead of skipping them |
 
 ### Examples
 
@@ -100,10 +97,9 @@ with the same reader, so the BAM is opened once. Region conversion additionally
 opens an indexed reader for the requested locus.
 
 - `@PG` identifying `c4_oligo`, or `OR`/`OY`/`OB`/`U2`/`Y2` tags, selects
-  oligo mode. Without either signature, it falls back to the existing C4 RNA
-  conversion. `CR`/`CY`/`UR` alone cannot distinguish RNA from oligo; for an
+  oligo mode. `CR`/`CY`/`UR` alone cannot distinguish RNA from oligo. For an
   oligo BAM lacking its program header and oligo-specific tags, explicitly
-  select `--library-type oligo`.
+  select `--format c4-oligo` or `--format c6-oligo`.
 - Oligo records without second-UMI tags select `c4`.
 - Double-UMI records select `c6` only when all sampled fragments
   have 30-base `CR`, ten-base `UR` and `U2`, valid matching quality tags,
@@ -142,9 +138,9 @@ Conversion errors stop the command with a nonzero exit status; output from
 earlier batches may already have been written and is incomplete.
 `--locus` and `--bx-list` are unavailable in oligo mode.
 Compression, thread selection, and FASTQ chunking work as in C4 mode.
-For a BAM without oligo metadata/tags, the existing C4 RNA conversion is
-selected. To force that conversion regardless of metadata, use
-`--library-type cDNA`.
+For RNA, an unpaired sample with 40-base `CR` and 10-base `UR` on every record
+selects C6. Auto-detected single-end C4 conversion stops if a later record
+has those C6 tags. Use `--format c4-rna` to select C4 explicitly.
 
 ### C6 double-UMI oligo BAM
 
@@ -152,15 +148,18 @@ selected. To force that conversion regardless of metadata, use
 bam2fastq -t 16 oligo.records.bam ./output_c6_oligo/
 ```
 
-To explicitly select C6, add `--library-type oligo --oligo-layout c6`.
+To explicitly select C6, add `--format c6-oligo`.
+By default (`--read-order auto` -> `R2R1`), C6 oligo writes logical R2 to
+`_1.fastq.gz` and reconstructed logical R1 to `_2.fastq.gz`; pass
+`--read-order R1R2` to emit logical R1 in `_1` and logical R2 in `_2`.
 This layout matches the C6 rules with three ten-base R1 barcode
 segments, UMI1 on R1, and UMI2 at R2 bases 1–10. The BAM writer stores UMI1
 in `UR`/`UY` and UMI2 in `U2`/`Y2`:
 
-| Output | Sequence | Quality |
-|--------|----------|---------|
-| R1 (40 bp) | `CR` (30 bp) + `UR` (10 bp) | `CY` + `UY` |
-| R2 | Complete stored R2, including UMI2 and oligo barcodes | BAM qualities as Phred+33 |
+| Logical Read | Sequence | Quality |
+|--------------|----------|---------|
+| R1 (40 bp, default `_2`) | `CR` (30 bp) + `UR` (10 bp) | `CY` + `UY` |
+| R2 (default `_1`) | Complete stored R2, including UMI2 and oligo barcodes | BAM qualities as Phred+33 |
 
 UMI2 is **not appended again**: `U2`/`Y2` must match the first ten bases and
 qualities of R2 in sequencing orientation. Both UMI tag pairs are required;
@@ -179,6 +178,12 @@ Configure downstream R1 extraction for these compact positions. R2's raw
 positions remain intact; use the R2 rule matching the input's dark-cycle
 setting. Other double-UMI arrangements (such as both UMIs on R2) are not
 covered by this C6 preset.
+
+### C6 RNA (`c6-rna`), CRISPR (`crispr`), and ATAC (`atac`) BAMs
+
+- **C6 RNA (`--format c6-rna`)**: Unpaired BAM records with 40-base `CR`/`CY` (`CB` 30 bp + `ProbeBC` 10 bp) and 10-base `UR`/`UY`. Logical R1 is reconstructed as `CR[0..30] + UR(10) + CR[30..40]` (50 bp, matching C6 `darkreaction`), and logical R2 is the stored BAM sequence. Default `--read-order` is `R2R1` (`_1` = cDNA R2, `_2` = reconstructed R1).
+- **CRISPR (`--format crispr`)**: Unpaired, unmapped BAM records (including `QCFAIL` records) carrying full original R1 in `1R`/`1Y` and R2 in BAM `SEQ`/`QUAL`. Default `--read-order` is `R2R1` (`_1` = guide R2, `_2` = full R1 from `1R`/`1Y`). `--locus` and `--bx-list` are unavailable.
+- **ATAC (`--format atac`)**: Paired-end BAM records (including unmapped pairs) carrying `CR`/`CY` tags and untrimmed genomic R1/R2 sequences. Reconstructs `R1 = CR + R1_seq` (`CY + R1_qual`) and `R2 = R2_seq` (`R2_qual`), matching `ATACFORMAT["R1R2"]`. Default `--read-order` is `R1R2`.
 
 ---
 
@@ -242,22 +247,23 @@ running while recovering orphaned pairs and closing/compressing FASTQ output.
 Counters update in batches; redirected/non-terminal output omits the animation
 and retains the final statistics.
 
-The working-memory target sizes the mate cache, bounded queues, sorting buffers,
-and output buffers. The mate cache grows on demand; sorting buffers are allocated
+The working-memory target is half the available system memory, with a minimum
+of 1 MiB. It sizes the mate cache, bounded queues, sorting buffers, and output
+buffers. The mate cache grows on demand; sorting buffers are allocated
 only when unmatched reads must be spilled. Whole-cell barcode filtering streams
 records instead of collecting every record for a barcode in memory.
 
 Record lengths, batch contents, allocators, htslib, and compression backends add
-memory outside these budgets. Peak RSS can exceed `--max-memory`, particularly
-with unusually long reads or many output streams. macOS sizing uses the actual
+memory outside these budgets. Peak RSS can exceed the working-memory target,
+particularly with unusually long reads or many output streams. macOS sizing uses the actual
 VM page size and sums free, inactive, and speculative pages. Linux uses
 `MemAvailable`; container/cgroup limits are not currently detected.
 
 Malformed required tags, invalid sequences/qualities, BAM read failures, and
 FASTQ write/finish failures stop conversion with a nonzero exit status. Earlier
 output may already exist and is incomplete. Unmatched cDNA mates are skipped
-and counted with the default `--relaxed=true`; select `--relaxed=false` for
-strict pairing. Region filtering intentionally allows missing mates outside
+and counted by default. Use `--strict` to fail on unmatched or duplicate mate
+records. Region filtering intentionally allows missing mates outside
 the requested region. Output chunks open lazily, avoiding an extra empty chunk
 at an exact splitting boundary. Separate lanes have separate output files.
 
